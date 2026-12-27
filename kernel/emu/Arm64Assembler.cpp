@@ -219,6 +219,24 @@ AssembleResult assembleArm64Text(const std::string& source) {
             }
             uint32_t base = (ln.mnemonic == "LDR") ? 0xF9400000u : 0xF9000000u;
             res.machineCode.push_back(base | ((static_cast<uint32_t>(offBytes / 8) & 0xFFFu) << 10) | (r1 << 5) | r0);
+        } else if (ln.mnemonic == "BL") {
+            if (ops.size() != 1 || labels.find(ops[0]) == labels.end()) {
+                res.errorMessage = "Line " + std::to_string(ln.lineNum) + ": BL expects a valid label";
+                return res;
+            }
+            int32_t insnDelta = static_cast<int32_t>(labels[ops[0]]) - static_cast<int32_t>(idx);
+            uint32_t imm26 = static_cast<uint32_t>(insnDelta) & 0x03FFFFFFu;
+            res.machineCode.push_back(0x94000000u | imm26);
+        } else if (ln.mnemonic == "ADR") {
+            if (ops.size() != 2 || !parseReg(ops[0], r0) || labels.find(ops[1]) == labels.end()) {
+                res.errorMessage = "Line " + std::to_string(ln.lineNum) + ": ADR expects Xd, label";
+                return res;
+            }
+            int32_t byteDelta = (static_cast<int32_t>(labels[ops[1]]) - static_cast<int32_t>(idx)) * 4;
+            uint32_t u = static_cast<uint32_t>(byteDelta) & 0x1FFFFFu;
+            uint32_t immlo = u & 0x3u;
+            uint32_t immhi = (u >> 2) & 0x7FFFFu;
+            res.machineCode.push_back(0x10000000u | (immlo << 29) | (immhi << 5) | r0);
         } else if (ln.mnemonic == "STRB" || ln.mnemonic == "LDRB") {
             uint64_t offBytes = 0;
             if (ops.size() != 2 || !parseReg(ops[0], r0) || !parseMemOperand(ops[1], r1, offBytes)) {

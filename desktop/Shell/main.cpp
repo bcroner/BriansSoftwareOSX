@@ -6,6 +6,7 @@
 #include "MachOLoader.hpp"
 #include "MachOEmulator.hpp"
 #include "Arm64Assembler.hpp"
+#include "MachIPC.hpp"
 
 #include <SDL.h>
 #include "imgui.h"
@@ -144,7 +145,7 @@ private:
 class TerminalWindow : public BSWindow {
 public:
     TerminalWindow() : BSWindow("terminal", "Terminal", {210.0f, 130.0f, 580.0f, 350.0f}) {
-        history_.push_back("BriansSoftwareOSX Darwin-Compatible Clean-Room Shell v0.8.0");
+        history_.push_back("BriansSoftwareOSX Darwin-Compatible Clean-Room Shell v0.9.0");
         history_.push_back("Type 'help', 'uname', 'macho', 'version', or 'clear'.");
     }
 
@@ -177,11 +178,11 @@ public:
 private:
     void execute(const std::string& cmd) {
         if (cmd == "help") {
-            history_.push_back("Available commands: help, uname, macho [path], run-macho [path], version, clear");
+            history_.push_back("Available commands: help, uname, macho [path], run-macho [path], ipc-demo, version, clear");
         } else if (cmd == "uname") {
             history_.push_back("BriansSoftwareOSX 0.2.0 Clean-Room Kernel (AGPL-3.0-or-later)");
         } else if (cmd == "version") {
-            history_.push_back("BriansSoftwareOSX v0.8.0 (Aqua Compositor + Spotlight + BSAppKit)");
+            history_.push_back("BriansSoftwareOSX v0.9.0 (Aqua Compositor + Spotlight + BSAppKit)");
         } else if (cmd == "macho" || cmd.rfind("macho ", 0) == 0) {
             std::string target = (cmd.size() > 6) ? cmd.substr(6) : "./build/bosx-shell";
             auto parsed = bosx::kernel::macho::parseMachO64File(target);
@@ -208,6 +209,16 @@ private:
                     history_.push_back("  [LC_LOAD_DYLIB] " + dl);
                 }
             }
+        } else if (cmd == "ipc-demo") {
+            auto& ipc = bosx::kernel::ipc::MachKernelIPC::shared();
+            uint32_t clientPid = ipc.spawnTask("com.bosx.FinderClient", 31);
+            bosx::kernel::ipc::MachPortName serverPort = 0;
+            ipc.allocatePort(100, bosx::kernel::ipc::MACH_PORT_RIGHT_RECEIVE, serverPort);
+            bosx::kernel::ipc::MachMessage msg{serverPort, 0, 1001, clientPid, "kCFRunLoopWakeUp"};
+            ipc.sendMessage(msg);
+            bosx::kernel::ipc::MachMessage rx{};
+            ipc.receiveMessage(100, serverPort, rx);
+            history_.push_back("Mach IPC round-trip completed! Check Activity Monitor -> Mach IPC & Tasks.");
         } else if (cmd == "clear") {
             history_.clear();
         } else if (!cmd.empty()) {
@@ -226,7 +237,7 @@ public:
         setVisible(false);
         std::snprintf(pathBuf_, sizeof(pathBuf_), "/tmp/bosx_note.txt");
         std::snprintf(textBuf_, sizeof(textBuf_),
-            "// SPDX-License-Identifier: AGPL-3.0-or-later\nWelcome to BriansSoftwareOSX v0.8.0 TextEdit!\n");
+            "// SPDX-License-Identifier: AGPL-3.0-or-later\nWelcome to BriansSoftwareOSX v0.9.0 TextEdit!\n");
     }
 
     void renderContent() override {
@@ -257,37 +268,87 @@ private:
 class ActivityMonitorWindow : public BSWindow {
 public:
     ActivityMonitorWindow(std::vector<BSWindow*>& allWindows)
-        : BSWindow("activity", "Activity Monitor", {280.0f, 95.0f, 540.0f, 340.0f}), windows_(allWindows) {
+        : BSWindow("activity", "Activity Monitor", {250.0f, 85.0f, 620.0f, 410.0f}), windows_(allWindows) {
         setVisible(false);
     }
 
     void renderContent() override {
-        float fps = ImGui::GetIO().Framerate;
-        fpsHistory_[fpsIdx_] = fps;
-        fpsIdx_ = (fpsIdx_ + 1) % 90;
+        auto& ipc = bosx::kernel::ipc::MachKernelIPC::shared();
+        ipc.runSchedulerTick();
 
-        ImGui::Text("Compositor Frame Rate: %.1f FPS (%.2f ms/frame)", fps, fps > 0.0f ? 1000.0f / fps : 0.0f);
-        ImGui::PlotLines("##FPSGraph", fpsHistory_, 90, fpsIdx_, "FPS", 0.0f, 144.0f, ImVec2(-1, 60));
-        ImGui::Separator();
+        if (ImGui::BeginTabBar("ActivityTabs")) {
+            if (ImGui::BeginTabItem("GUI Processes")) {
+                float fps = ImGui::GetIO().Framerate;
+                fpsHistory_[fpsIdx_] = fps;
+                fpsIdx_ = (fpsIdx_ + 1) % 90;
 
-        if (ImGui::BeginTable("ProcTable", 3, ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerV)) {
-            ImGui::TableSetupColumn("Process Name");
-            ImGui::TableSetupColumn("State");
-            ImGui::TableSetupColumn("Bundle ID");
-            ImGui::TableHeadersRow();
+                ImGui::Text("Compositor Frame Rate: %.1f FPS (%.2f ms/frame)", fps, fps > 0.0f ? 1000.0f / fps : 0.0f);
+                ImGui::PlotLines("##FPSGraph", fpsHistory_, 90, fpsIdx_, "FPS", 0.0f, 144.0f, ImVec2(-1, 60));
+                ImGui::Separator();
 
-            for (auto* w : windows_) {
-                ImGui::TableNextRow();
-                ImGui::TableSetColumnIndex(0);
-                ImGui::TextUnformatted(w->title().c_str());
-                ImGui::TableSetColumnIndex(1);
-                if (!w->isVisible()) ImGui::TextDisabled("Inactive");
-                else if (w->isMinimized()) ImGui::TextColored(ImVec4(1.0f, 0.8f, 0.2f, 1.0f), "Minimized");
-                else ImGui::TextColored(ImVec4(0.3f, 0.9f, 0.4f, 1.0f), "Running");
-                ImGui::TableSetColumnIndex(2);
-                ImGui::Text("com.brianssoftware.osx.%s", w->id().c_str());
+                if (ImGui::BeginTable("ProcTable", 3, ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerV)) {
+                    ImGui::TableSetupColumn("Process Name");
+                    ImGui::TableSetupColumn("State");
+                    ImGui::TableSetupColumn("Bundle ID");
+                    ImGui::TableHeadersRow();
+
+                    for (auto* w : windows_) {
+                        ImGui::TableNextRow();
+                        ImGui::TableSetColumnIndex(0);
+                        ImGui::TextUnformatted(w->title().c_str());
+                        ImGui::TableSetColumnIndex(1);
+                        if (!w->isVisible()) ImGui::TextDisabled("Inactive");
+                        else if (w->isMinimized()) ImGui::TextColored(ImVec4(1.0f, 0.8f, 0.2f, 1.0f), "Minimized");
+                        else ImGui::TextColored(ImVec4(0.3f, 0.9f, 0.4f, 1.0f), "Running");
+                        ImGui::TableSetColumnIndex(2);
+                        ImGui::Text("com.brianssoftware.osx.%s", w->id().c_str());
+                    }
+                    ImGui::EndTable();
+                }
+                ImGui::EndTabItem();
             }
-            ImGui::EndTable();
+
+            if (ImGui::BeginTabItem("Mach IPC & Tasks")) {
+                if (ImGui::Button("Send Mach IPC Ping")) {
+                    uint32_t senderPid = ipc.spawnTask("com.bosx.WindowServer", 37);
+                    bosx::kernel::ipc::MachPortName p = 0;
+                    ipc.allocatePort(100, bosx::kernel::ipc::MACH_PORT_RIGHT_RECEIVE, p);
+                    ipc.sendMessage({p, 0, 42, senderPid, "mach_msg_ping"});
+                    bosx::kernel::ipc::MachMessage rx{};
+                    ipc.receiveMessage(100, p, rx);
+                }
+                ImGui::SameLine();
+                if (ImGui::Button("Reset Kernel IPC")) {
+                    ipc.reset();
+                }
+                ImGui::Separator();
+
+                if (ImGui::BeginTable("MachTasksTable", 4, ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerV)) {
+                    ImGui::TableSetupColumn("PID", ImGuiTableColumnFlags_WidthFixed, 55.0f);
+                    ImGui::TableSetupColumn("Darwin Task");
+                    ImGui::TableSetupColumn("Priority", ImGuiTableColumnFlags_WidthFixed, 65.0f);
+                    ImGui::TableSetupColumn("Slices", ImGuiTableColumnFlags_WidthFixed, 75.0f);
+                    ImGui::TableHeadersRow();
+                    for (const auto& t : ipc.tasks()) {
+                        ImGui::TableNextRow();
+                        ImGui::TableSetColumnIndex(0); ImGui::Text("%u", t.pid);
+                        ImGui::TableSetColumnIndex(1); ImGui::TextUnformatted(t.name.c_str());
+                        ImGui::TableSetColumnIndex(2); ImGui::Text("%d", t.priority);
+                        ImGui::TableSetColumnIndex(3); ImGui::Text("%llu", static_cast<unsigned long long>(t.scheduledSlices));
+                    }
+                    ImGui::EndTable();
+                }
+
+                ImGui::Separator();
+                ImGui::TextDisabled("Kernel Mach Port & Message Audit Log");
+                ImGui::BeginChild("IpcLog", ImVec2(0, 0), true);
+                for (const auto& entry : ipc.auditLog()) {
+                    ImGui::TextWrapped("%s", entry.c_str());
+                }
+                ImGui::EndChild();
+                ImGui::EndTabItem();
+            }
+            ImGui::EndTabBar();
         }
     }
 
@@ -417,7 +478,7 @@ public:
     }
 
     void renderContent() override {
-        ImGui::Text("BriansSoftwareOSX v0.8.0");
+        ImGui::Text("BriansSoftwareOSX v0.9.0");
         ImGui::Separator();
         ImGui::BulletText("License: GNU AGPL-3.0-or-later");
         ImGui::BulletText("Compliance: 100%% Clean-Room Implementation");
@@ -505,7 +566,7 @@ int main(int argc, char** argv) {
 
     Uint32 winFlags = headless ? SDL_WINDOW_HIDDEN : (SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI);
     SDL_Window* window = SDL_CreateWindow(
-        "BriansSoftwareOSX v0.8.0 Desktop Compositor",
+        "BriansSoftwareOSX v0.9.0 Desktop Compositor",
         SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
         1280, 800, winFlags
     );
