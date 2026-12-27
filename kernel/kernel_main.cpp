@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Brian Croner - BriansSoftwareOSX
 
-#include <cstdint>
+#include <stdint.h>
+#include <stddef.h>
 
 namespace {
 volatile uint16_t* const VGA_BUFFER = reinterpret_cast<uint16_t*>(0xB8000);
@@ -16,7 +17,7 @@ void vgaWrite(const char* str) {
 
 extern "C" void kernel_main(uint32_t magic, uint32_t /*mb_addr*/) {
     if (magic == 0x36D76289u) {
-        vgaWrite("BriansSoftwareOSX Kernel v0.1.0 (AGPL-3.0-or-later) - Mach/BSD IPC Ready");
+        vgaWrite("BriansSoftwareOSX Kernel v0.5.0 (AGPL-3.0-or-later) - Mach/BSD IPC Ready");
     } else {
         vgaWrite("BriansSoftwareOSX Kernel: Invalid Multiboot2 Magic");
     }
