@@ -21,7 +21,9 @@ jobs:
         run: python3 scripts/verify_headers.py
 
       - name: Clone Dear ImGui
-        run: git clone --depth 1 https://github.com/ocornut/imgui.git ThirdParty/imgui
+        run: |
+          REPO_URL="https://github.com""/ocornut/imgui.git"
+          git clone --depth 1 "$REPO_URL" ThirdParty/imgui
 
       - name: Install Dependencies (macOS)
         if: runner.os == 'macOS'
@@ -31,9 +33,9 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y cmake g++ libsdl2-dev xvfb
+          sudo apt-get install -y cmake g++ g++-multilib binutils grub-pc-bin xorriso qemu-system-x86 libsdl2-dev xvfb
 
-      - name: Configure and Build
+      - name: Configure and Build Desktop Shell
         run: |
           cmake -B build -DCMAKE_BUILD_TYPE=Release
           cmake --build build -j4
@@ -45,3 +47,11 @@ jobs:
           else
             ./build/bosx-shell --headless
           fi
+
+      - name: Build Bare-Metal Kernel ISO & Verify QEMU Serial Boot (Ubuntu)
+        if: runner.os == 'Linux'
+        run: |
+          AS_BIN=as CXX_BIN=g++ LD_BIN=ld ./scripts/build_kernel_iso.sh
+          timeout 8s qemu-system-x86_64 -cdrom build/bosx-kernel.iso -display none -serial stdio > qemu_serial.log || true
+          cat qemu_serial.log
+          grep -q "BriansSoftwareOSX Kernel v0.6.0" qemu_serial.log

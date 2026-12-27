@@ -143,7 +143,7 @@ private:
 class TerminalWindow : public BSWindow {
 public:
     TerminalWindow() : BSWindow("terminal", "Terminal", {210.0f, 130.0f, 580.0f, 350.0f}) {
-        history_.push_back("BriansSoftwareOSX Darwin-Compatible Clean-Room Shell v0.5.0");
+        history_.push_back("BriansSoftwareOSX Darwin-Compatible Clean-Room Shell v0.6.0");
         history_.push_back("Type 'help', 'uname', 'macho', 'version', or 'clear'.");
     }
 
@@ -180,7 +180,7 @@ private:
         } else if (cmd == "uname") {
             history_.push_back("BriansSoftwareOSX 0.2.0 Clean-Room Kernel (AGPL-3.0-or-later)");
         } else if (cmd == "version") {
-            history_.push_back("BriansSoftwareOSX v0.5.0 (Aqua Compositor + Spotlight + BSAppKit)");
+            history_.push_back("BriansSoftwareOSX v0.6.0 (Aqua Compositor + Spotlight + BSAppKit)");
         } else if (cmd == "macho" || cmd.rfind("macho ", 0) == 0) {
             std::string target = (cmd.size() > 6) ? cmd.substr(6) : "./build/bosx-shell";
             auto parsed = bosx::kernel::macho::parseMachO64File(target);
@@ -225,7 +225,7 @@ public:
         setVisible(false);
         std::snprintf(pathBuf_, sizeof(pathBuf_), "/tmp/bosx_note.txt");
         std::snprintf(textBuf_, sizeof(textBuf_),
-            "// SPDX-License-Identifier: AGPL-3.0-or-later\nWelcome to BriansSoftwareOSX v0.5.0 TextEdit!\n");
+            "// SPDX-License-Identifier: AGPL-3.0-or-later\nWelcome to BriansSoftwareOSX v0.6.0 TextEdit!\n");
     }
 
     void renderContent() override {
@@ -296,6 +296,68 @@ private:
     int fpsIdx_ = 0;
 };
 
+class CpuInspectorWindow : public BSWindow {
+public:
+    CpuInspectorWindow() : BSWindow("cpuinspector", "CPU Inspector", {180.0f, 85.0f, 660.0f, 430.0f}) {
+        setVisible(false);
+        runDemo();
+    }
+
+    void runDemo() {
+        bosx::kernel::emu::MachOUserSandbox sandbox;
+        lastResult_ = sandbox.runBuiltInDemo();
+    }
+
+    void renderContent() override {
+        if (ImGui::Button("Run ARM64 Subroutine Demo")) {
+            runDemo();
+        }
+        ImGui::SameLine();
+        ImGui::Text("PC: 0x%llx | SP: 0x%llx | Executed: %llu insns | Exit: %d",
+            static_cast<unsigned long long>(lastResult_.finalCpu.pc),
+            static_cast<unsigned long long>(lastResult_.finalCpu.sp),
+            static_cast<unsigned long long>(lastResult_.instructionsExecuted),
+            lastResult_.exitCode);
+        ImGui::Separator();
+
+        ImGui::BeginChild("RegPane", ImVec2(270, 0), true);
+        ImGui::TextDisabled("AArch64 Registers (X0 - X30)");
+        ImGui::Separator();
+        if (ImGui::BeginTable("RegTable", 2, ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerV)) {
+            ImGui::TableSetupColumn("Reg", ImGuiTableColumnFlags_WidthFixed, 55.0f);
+            ImGui::TableSetupColumn("64-Bit Value");
+            ImGui::TableHeadersRow();
+            for (int i = 0; i < 31; ++i) {
+                ImGui::TableNextRow();
+                ImGui::TableSetColumnIndex(0);
+                if (i == 29) ImGui::TextUnformatted("X29/FP");
+                else if (i == 30) ImGui::TextUnformatted("X30/LR");
+                else ImGui::Text("X%d", i);
+                ImGui::TableSetColumnIndex(1);
+                ImGui::Text("0x%016llx", static_cast<unsigned long long>(lastResult_.finalCpu.x[i]));
+            }
+            ImGui::EndTable();
+        }
+        ImGui::EndChild();
+
+        ImGui::SameLine();
+        ImGui::BeginChild("TracePane", ImVec2(0, 0), true);
+        ImGui::TextDisabled("Instruction & Syscall Execution Trace");
+        ImGui::Separator();
+        for (const auto& line : lastResult_.traceLog) {
+            ImGui::TextWrapped("%s", line.c_str());
+        }
+        if (!lastResult_.stdoutLog.empty()) {
+            ImGui::Separator();
+            ImGui::TextColored(ImVec4(0.35f, 0.92f, 0.50f, 1.0f), "stdout: %s", lastResult_.stdoutLog.c_str());
+        }
+        ImGui::EndChild();
+    }
+
+private:
+    bosx::kernel::emu::EmuExecutionResult lastResult_{};
+};
+
 class SettingsWindow : public BSWindow {
 public:
     SettingsWindow() : BSWindow("settings", "System Settings", {310.0f, 110.0f, 500.0f, 320.0f}) {
@@ -303,7 +365,7 @@ public:
     }
 
     void renderContent() override {
-        ImGui::Text("BriansSoftwareOSX v0.5.0");
+        ImGui::Text("BriansSoftwareOSX v0.6.0");
         ImGui::Separator();
         ImGui::BulletText("License: GNU AGPL-3.0-or-later");
         ImGui::BulletText("Compliance: 100%% Clean-Room Implementation");
@@ -391,7 +453,7 @@ int main(int argc, char** argv) {
 
     Uint32 winFlags = headless ? SDL_WINDOW_HIDDEN : (SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI);
     SDL_Window* window = SDL_CreateWindow(
-        "BriansSoftwareOSX v0.5.0 Desktop Compositor",
+        "BriansSoftwareOSX v0.6.0 Desktop Compositor",
         SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
         1280, 800, winFlags
     );
@@ -437,8 +499,9 @@ int main(int argc, char** argv) {
     TerminalWindow terminal;
     TextEditWindow textEdit;
     ActivityMonitorWindow activity(windows);
+    CpuInspectorWindow cpuInspector;
     SettingsWindow settings;
-    windows = {&finder, &terminal, &textEdit, &activity, &settings};
+    windows = {&finder, &terminal, &textEdit, &activity, &cpuInspector, &settings};
 
     bool spotlightOpen = false;
     bool focusSpotlight = false;
@@ -606,7 +669,7 @@ int main(int argc, char** argv) {
             ImGui::PopStyleVar();
         }
 
-        float dockWidth = 540.0f;
+        float dockWidth = 646.0f;
         float dockHeight = 64.0f;
         ImGui::SetNextWindowPos(
             ImVec2((vp->Size.x - dockWidth) * 0.5f, vp->Size.y - dockHeight - 10.0f),

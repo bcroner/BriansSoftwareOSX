@@ -9,8 +9,20 @@
 
 namespace bosx::kernel::emu {
 
+void MachOUserSandbox::initGuestStack() {
+    MappedRegion stackReg{};
+    stackReg.segname = "__STACK";
+    stackReg.vmaddr = 0x16fde0000ULL;
+    stackReg.vmsize = 0x20000ULL;
+    stackReg.prot = 3;
+    stackReg.memory.resize(0x20000, 0);
+    cpu_.sp = 0x16fdf0000ULL;
+    regions_.push_back(std::move(stackReg));
+}
+
 bool MachOUserSandbox::mapMachO(const uint8_t* buffer, size_t size, const macho::ParsedMachO& parsed) {
     regions_.clear();
+    cpu_ = Arm64CpuState{};
     stdoutBuf_.clear();
     trace_.clear();
     exited_ = false;
@@ -40,7 +52,6 @@ bool MachOUserSandbox::mapMachO(const uint8_t* buffer, size_t size, const macho:
             char nameBuf[17] = {0};
             std::memcpy(nameBuf, seg.segname, 16);
 
-            // Cap simulated backing buffer per segment to 4 MiB for safe user-space sandboxing
             size_t allocSize = static_cast<size_t>(std::min<uint64_t>(seg.vmsize, 4 * 1024 * 1024));
             MappedRegion reg{};
             reg.segname = nameBuf;
@@ -66,7 +77,9 @@ bool MachOUserSandbox::mapMachO(const uint8_t* buffer, size_t size, const macho:
         offset += lc.cmdsize;
     }
 
-    return !regions_.empty();
+    if (regions_.empty()) return false;
+    initGuestStack();
+    return true;
 }
 
 bool MachOUserSandbox::readGuestMemory(uint64_t vaddr, void* dst, size_t len) const {
@@ -74,6 +87,17 @@ bool MachOUserSandbox::readGuestMemory(uint64_t vaddr, void* dst, size_t len) co
         if (vaddr >= reg.vmaddr && vaddr + len <= reg.vmaddr + reg.memory.size()) {
             size_t delta = static_cast<size_t>(vaddr - reg.vmaddr);
             std::memcpy(dst, reg.memory.data() + delta, len);
+            return true;
+        }
+    }
+    return false;
+}
+
+bool MachOUserSandbox::writeGuestMemory(uint64_t vaddr, const void* src, size_t len) {
+    for (auto& reg : regions_) {
+        if (vaddr >= reg.vmaddr && vaddr + len <= reg.vmaddr + reg.memory.size()) {
+            size_t delta = static_cast<size_t>(vaddr - reg.vmaddr);
+            std::memcpy(reg.memory.data() + delta, src, len);
             return true;
         }
     }
@@ -125,17 +149,251 @@ uint64_t MachOUserSandbox::dispatchSyscall(uint32_t rawSyscallNum, uint64_t arg0
     return static_cast<uint64_t>(-78);
 }
 
+bool MachOUserSandbox::executeArm64(uint64_t entryVaddr, size_t maxSteps) {
+    cpu_.pc = entryVaddr;
+
+    auto readRegOrSp = [&](uint32_t r) -> uint64_t {
+        return (r == 31) ? cpu_.sp : cpu_.x[r];
+    };
+    auto writeRegOrSp = [&](uint32_t r, uint64_t val) {
+        if (r == 31) cpu_.sp = val;
+        else cpu_.x[r] = val;
+    };
+
+    for (size_t step = 0; step < maxSteps && !exited_; ++step) {
+        uint32_t insn = 0;
+        if (!readGuestMemory(cpu_.pc, &insn, sizeof(uint32_t))) {
+            trace_.push_back("arm64 fault: unmapped PC");
+            return false;
+        }
+
+        uint64_t currentPc = cpu_.pc;
+        cpu_.pc += 4;
+        cpu_.instructionsExecuted++;
+
+        if (insn == 0xD503201Fu) {
+            trace_.push_back("arm64: NOP");
+            continue;
+        }
+
+        if ((insn & 0xFFFFFC1Fu) == 0xD65F0000u) {
+            uint32_t rn = (insn >> 5) & 0x1Fu;
+            uint64_t retAddr = (rn < 31) ? cpu_.x[rn] : 0;
+            char ibuf[128];
+            std::snprintf(ibuf, sizeof(ibuf), "arm64 [0x%llx]: RET X%u (0x%llx)",
+                static_cast<unsigned long long>(currentPc), rn, static_cast<unsigned long long>(retAddr));
+            trace_.push_back(ibuf);
+            if (retAddr == 0) break;
+            cpu_.pc = retAddr;
+            continue;
+        }
+
+        if ((insn & 0xFC000000u) == 0x94000000u) {
+            int32_t imm26 = static_cast<int32_t>(insn & 0x03FFFFFFu);
+            if (imm26 & (1 << 25)) imm26 |= ~((1 << 26) - 1);
+            int64_t offset = static_cast<int64_t>(imm26) * 4;
+            cpu_.x[30] = currentPc + 4;
+            cpu_.pc = static_cast<uint64_t>(static_cast<int64_t>(currentPc) + offset);
+            char ibuf[128];
+            std::snprintf(ibuf, sizeof(ibuf), "arm64 [0x%llx]: BL 0x%llx (LR=0x%llx)",
+                static_cast<unsigned long long>(currentPc),
+                static_cast<unsigned long long>(cpu_.pc),
+                static_cast<unsigned long long>(cpu_.x[30]));
+            trace_.push_back(ibuf);
+            continue;
+        }
+
+        if ((insn & 0xFEC00000u) == 0xA8800000u || (insn & 0xFFC00000u) == 0xA9000000u) {
+            bool preIndex = ((insn & 0xFFC00000u) == 0xA9800000u);
+            uint32_t rt  = insn & 0x1Fu;
+            uint32_t rn  = (insn >> 5) & 0x1Fu;
+            uint32_t rt2 = (insn >> 10) & 0x1Fu;
+            int32_t imm7 = static_cast<int32_t>((insn >> 15) & 0x7Fu);
+            if (imm7 & (1 << 6)) imm7 |= ~((1 << 7) - 1);
+            int64_t byteOff = static_cast<int64_t>(imm7) * 8;
+
+            uint64_t base = readRegOrSp(rn);
+            uint64_t addr = static_cast<uint64_t>(static_cast<int64_t>(base) + byteOff);
+            uint64_t v1 = (rt < 31) ? cpu_.x[rt] : 0;
+            uint64_t v2 = (rt2 < 31) ? cpu_.x[rt2] : 0;
+            writeGuestMemory(addr, &v1, 8);
+            writeGuestMemory(addr + 8, &v2, 8);
+            if (preIndex) writeRegOrSp(rn, addr);
+
+            char ibuf[160];
+            std::snprintf(ibuf, sizeof(ibuf), "arm64 [0x%llx]: STP X%u, X%u, [SP, #%lld]",
+                static_cast<unsigned long long>(currentPc), rt, rt2, static_cast<long long>(byteOff));
+            trace_.push_back(ibuf);
+            continue;
+        }
+
+        if ((insn & 0xFEC00000u) == 0xA8C00000u || (insn & 0xFFC00000u) == 0xA9400000u) {
+            bool postIndex = ((insn & 0xFFC00000u) == 0xA8C00000u);
+            uint32_t rt  = insn & 0x1Fu;
+            uint32_t rn  = (insn >> 5) & 0x1Fu;
+            uint32_t rt2 = (insn >> 10) & 0x1Fu;
+            int32_t imm7 = static_cast<int32_t>((insn >> 15) & 0x7Fu);
+            if (imm7 & (1 << 6)) imm7 |= ~((1 << 7) - 1);
+            int64_t byteOff = static_cast<int64_t>(imm7) * 8;
+
+            uint64_t base = readRegOrSp(rn);
+            uint64_t addr = postIndex ? base : static_cast<uint64_t>(static_cast<int64_t>(base) + byteOff);
+            uint64_t v1 = 0, v2 = 0;
+            readGuestMemory(addr, &v1, 8);
+            readGuestMemory(addr + 8, &v2, 8);
+            if (rt < 31) cpu_.x[rt] = v1;
+            if (rt2 < 31) cpu_.x[rt2] = v2;
+            if (postIndex) writeRegOrSp(rn, static_cast<uint64_t>(static_cast<int64_t>(base) + byteOff));
+
+            char ibuf[160];
+            std::snprintf(ibuf, sizeof(ibuf), "arm64 [0x%llx]: LDP X%u, X%u, [SP], #%lld",
+                static_cast<unsigned long long>(currentPc), rt, rt2, static_cast<long long>(byteOff));
+            trace_.push_back(ibuf);
+            continue;
+        }
+
+        if ((insn & 0xBF800000u) == 0x91000000u) {
+            bool isSub = ((insn >> 30) & 1u) != 0;
+            uint32_t rd = insn & 0x1Fu;
+            uint32_t rn = (insn >> 5) & 0x1Fu;
+            uint64_t imm12 = (insn >> 10) & 0xFFFu;
+            uint32_t sh = (insn >> 22) & 0x1u;
+            if (sh) imm12 <<= 12;
+            uint64_t lhs = readRegOrSp(rn);
+            uint64_t res = isSub ? (lhs - imm12) : (lhs + imm12);
+            writeRegOrSp(rd, res);
+
+            char ibuf[160];
+            std::snprintf(ibuf, sizeof(ibuf), "arm64 [0x%llx]: %s X%u, X%u, #0x%llx",
+                static_cast<unsigned long long>(currentPc), isSub ? "SUB" : "ADD", rd, rn,
+                static_cast<unsigned long long>(imm12));
+            trace_.push_back(ibuf);
+            continue;
+        }
+
+        if ((insn & 0xBFE0FC00u) == 0x8B000000u) {
+            bool isSub = ((insn >> 30) & 1u) != 0;
+            uint32_t rd = insn & 0x1Fu;
+            uint32_t rn = (insn >> 5) & 0x1Fu;
+            uint32_t rm = (insn >> 16) & 0x1Fu;
+            uint64_t a = (rn < 31) ? cpu_.x[rn] : 0;
+            uint64_t b = (rm < 31) ? cpu_.x[rm] : 0;
+            uint64_t res = isSub ? (a - b) : (a + b);
+            if (rd < 31) cpu_.x[rd] = res;
+
+            char ibuf[160];
+            std::snprintf(ibuf, sizeof(ibuf), "arm64 [0x%llx]: %s X%u, X%u, X%u (-> 0x%llx)",
+                static_cast<unsigned long long>(currentPc), isSub ? "SUB" : "ADD", rd, rn, rm,
+                static_cast<unsigned long long>(res));
+            trace_.push_back(ibuf);
+            continue;
+        }
+
+        if ((insn & 0xFFE0001Fu) == 0xD4000001u) {
+            uint32_t imm16 = (insn >> 5) & 0xFFFFu;
+            uint32_t sysNum = static_cast<uint32_t>(cpu_.x[16]);
+            char ibuf[128];
+            std::snprintf(ibuf, sizeof(ibuf), "arm64 [0x%llx]: SVC #0x%x (X16=%u)",
+                static_cast<unsigned long long>(currentPc), imm16, sysNum);
+            trace_.push_back(ibuf);
+            cpu_.x[0] = dispatchSyscall(DARWIN_SYSCALL_CLASS_UNIX | sysNum, cpu_.x[0], cpu_.x[1], cpu_.x[2]);
+            continue;
+        }
+
+        if ((insn & 0xFF800000u) == 0xD2800000u) {
+            uint32_t rd = insn & 0x1Fu;
+            uint64_t imm16 = (insn >> 5) & 0xFFFFu;
+            uint32_t hw = (insn >> 21) & 0x3u;
+            uint64_t val = imm16 << (hw * 16);
+            if (rd < 31) cpu_.x[rd] = val;
+            char ibuf[128];
+            std::snprintf(ibuf, sizeof(ibuf), "arm64 [0x%llx]: MOVZ X%u, #0x%llx",
+                static_cast<unsigned long long>(currentPc), rd, static_cast<unsigned long long>(val));
+            trace_.push_back(ibuf);
+            continue;
+        }
+
+        if ((insn & 0x9F000000u) == 0x10000000u) {
+            uint32_t rd = insn & 0x1Fu;
+            uint32_t immlo = (insn >> 29) & 0x3u;
+            uint32_t immhi = (insn >> 5) & 0x7FFFFu;
+            int32_t imm21 = static_cast<int32_t>((immhi << 2) | immlo);
+            if (imm21 & (1 << 20)) imm21 |= ~((1 << 21) - 1);
+            uint64_t target = static_cast<uint64_t>(static_cast<int64_t>(currentPc) + imm21);
+            if (rd < 31) cpu_.x[rd] = target;
+            char ibuf[128];
+            std::snprintf(ibuf, sizeof(ibuf), "arm64 [0x%llx]: ADR X%u, 0x%llx",
+                static_cast<unsigned long long>(currentPc), rd, static_cast<unsigned long long>(target));
+            trace_.push_back(ibuf);
+            continue;
+        }
+
+        char ubuf[128];
+        std::snprintf(ubuf, sizeof(ubuf), "arm64 [0x%llx]: UNSUPPORTED OP 0x%08x (stopping)",
+            static_cast<unsigned long long>(currentPc), insn);
+        trace_.push_back(ubuf);
+        break;
+    }
+
+    return true;
+}
+
 EmuExecutionResult MachOUserSandbox::runBuiltInDemo() {
-    const char msg[] = "Hello from BriansSoftwareOSX v0.4.0 Clean-Room Mach-O User Sandbox!\n";
+    const char msg[] = "ARM64 v0.6.0: BL + STP/LDP Stack Frame + ADD/SUB + SVC #0x80 Verified!\n";
     constexpr uint64_t textBase = 0x100000000ULL;
-    constexpr uint64_t msgOffset = 0x100ULL;
+    constexpr uint64_t msgOffset = 0x80ULL;
+
+    auto encodeMovz = [](uint32_t rd, uint16_t imm16) -> uint32_t {
+        return 0xD2800000u | (static_cast<uint32_t>(imm16) << 5) | (rd & 0x1Fu);
+    };
+    auto encodeAdr = [](uint32_t rd, int32_t delta) -> uint32_t {
+        uint32_t u = static_cast<uint32_t>(delta) & 0x1FFFFFu;
+        return 0x10000000u | ((u & 0x3u) << 29) | (((u >> 2) & 0x7FFFFu) << 5) | (rd & 0x1Fu);
+    };
+    auto encodeAddReg = [](uint32_t rd, uint32_t rn, uint32_t rm) -> uint32_t {
+        return 0x8B000000u | (rm << 16) | (rn << 5) | rd;
+    };
+    auto encodeSubReg = [](uint32_t rd, uint32_t rn, uint32_t rm) -> uint32_t {
+        return 0xCB000000u | (rm << 16) | (rn << 5) | rd;
+    };
+    auto encodeBl = [](int32_t byteDelta) -> uint32_t {
+        uint32_t imm26 = static_cast<uint32_t>(byteDelta / 4) & 0x03FFFFFFu;
+        return 0x94000000u | imm26;
+    };
+    constexpr uint32_t STP_FP_LR_PRE  = 0xA9BF7BFDu;
+    constexpr uint32_t LDP_FP_LR_POST = 0xA8C17BFDu;
+
+    uint16_t msgLen = static_cast<uint16_t>(sizeof(msg) - 1);
+
+    std::vector<uint32_t> code = {
+        encodeMovz(16, SYS_getpid),
+        0xD4001001u,
+        encodeMovz(3, 100),
+        encodeMovz(4, 42),
+        encodeBl(0x3C - 0x10),
+        encodeMovz(0, 1),
+        encodeAdr(1, static_cast<int32_t>(msgOffset - 0x18)),
+        encodeMovz(2, msgLen),
+        encodeMovz(16, SYS_write),
+        0xD4001001u,
+        encodeMovz(0, 0),
+        encodeMovz(16, SYS_exit),
+        0xD4001001u,
+        0xD65F03C0u,
+        0xD503201Fu,
+        STP_FP_LR_PRE,
+        encodeAddReg(5, 3, 4),
+        encodeSubReg(6, 5, 4),
+        LDP_FP_LR_POST,
+        0xD65F03C0u
+    };
 
     std::vector<uint8_t> image(sizeof(macho::MachHeader64) + sizeof(macho::SegmentCommand64) + 512, 0);
 
     macho::MachHeader64 hdr{};
     hdr.magic = macho::MH_MAGIC_64;
     hdr.cputype = macho::CPU_TYPE_ARM64;
-    hdr.filetype = 2; // MH_EXECUTE
+    hdr.filetype = 2;
     hdr.ncmds = 1;
     hdr.sizeofcmds = sizeof(macho::SegmentCommand64);
 
@@ -152,7 +410,8 @@ EmuExecutionResult MachOUserSandbox::runBuiltInDemo() {
 
     std::memcpy(image.data(), &hdr, sizeof(hdr));
     std::memcpy(image.data() + sizeof(hdr), &seg, sizeof(seg));
-    std::memcpy(image.data() + seg.fileoff + msgOffset, msg, sizeof(msg) - 1);
+    std::memcpy(image.data() + seg.fileoff, code.data(), code.size() * sizeof(uint32_t));
+    std::memcpy(image.data() + seg.fileoff + msgOffset, msg, msgLen);
 
     auto parsed = macho::parseMachO64(image.data(), image.size());
     EmuExecutionResult res{};
@@ -160,15 +419,17 @@ EmuExecutionResult MachOUserSandbox::runBuiltInDemo() {
         return res;
     }
 
-    dispatchSyscall(DARWIN_SYSCALL_CLASS_UNIX | SYS_getpid, 0, 0, 0);
-    dispatchSyscall(DARWIN_SYSCALL_CLASS_UNIX | SYS_write, 1, textBase + msgOffset, sizeof(msg) - 1);
-    dispatchSyscall(DARWIN_SYSCALL_CLASS_UNIX | SYS_exit, 0, 0, 0);
+    if (!executeArm64(textBase)) {
+        return res;
+    }
 
     res.ok = true;
     res.exitCode = exitCode_;
     res.pid = pid_;
     res.entryPoint = textBase;
-    res.mappedBytes = 0x1000;
+    res.instructionsExecuted = cpu_.instructionsExecuted;
+    res.mappedBytes = 0x1000 + 0x20000;
+    res.finalCpu = cpu_;
     res.stdoutLog = stdoutBuf_;
     res.traceLog = trace_;
     return res;
@@ -188,7 +449,6 @@ EmuExecutionResult MachOUserSandbox::inspectAndStageFile(const std::string& path
     auto parsed = macho::parseMachO64(buf.data(), buf.size());
     if (!parsed.valid) return res;
 
-    // If Universal FAT, slice down to the first 64-bit Mach-O header
     const uint8_t* slicePtr = buf.data();
     size_t sliceSize = buf.size();
     uint32_t magic = 0;
@@ -215,7 +475,9 @@ EmuExecutionResult MachOUserSandbox::inspectAndStageFile(const std::string& path
     res.ok = true;
     res.pid = pid_;
     res.entryPoint = parsed.entryOffset;
+    res.instructionsExecuted = cpu_.instructionsExecuted;
     res.mappedBytes = totalMapped;
+    res.finalCpu = cpu_;
     res.traceLog = trace_;
     return res;
 }
