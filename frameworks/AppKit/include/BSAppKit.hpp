@@ -16,14 +16,26 @@ struct BSRect {
 class BSWindow {
 public:
     BSWindow(foundation::BSString id, foundation::BSString title, BSRect frame)
-        : id_(std::move(id)), title_(std::move(title)), frame_(frame) {}
+        : id_(std::move(id)), title_(std::move(title)), frame_(frame), savedFrame_(frame) {}
     virtual ~BSWindow() = default;
 
     const foundation::BSString& id() const noexcept { return id_; }
     const foundation::BSString& title() const noexcept { return title_; }
     BSRect& frame() noexcept { return frame_; }
+    const BSRect& savedFrame() const noexcept { return savedFrame_; }
+    void setSavedFrame(BSRect r) noexcept { savedFrame_ = r; }
+
     bool isVisible() const noexcept { return visible_; }
-    void setVisible(bool v) noexcept { visible_ = v; }
+    void setVisible(bool v) noexcept {
+        visible_ = v;
+        if (v) minimized_ = false;
+    }
+
+    bool isMinimized() const noexcept { return minimized_; }
+    void setMinimized(bool m) noexcept { minimized_ = m; }
+
+    bool isZoomed() const noexcept { return zoomed_; }
+    void setZoomed(bool z) noexcept { zoomed_ = z; }
 
     virtual void renderContent() = 0;
 
@@ -31,7 +43,10 @@ protected:
     foundation::BSString id_;
     foundation::BSString title_;
     BSRect frame_;
+    BSRect savedFrame_;
     bool visible_ = true;
+    bool minimized_ = false;
+    bool zoomed_ = false;
 };
 
 class BSApplication {

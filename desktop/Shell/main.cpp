@@ -11,8 +11,11 @@
 #include "imgui_impl_sdlrenderer2.h"
 
 #include <filesystem>
+#include <fstream>
 #include <vector>
 #include <string>
+#include <algorithm>
+#include <cctype>
 #include <ctime>
 #include <cstdio>
 #include <cstring>
@@ -24,7 +27,7 @@ using namespace bosx::appkit;
 
 class FinderWindow : public BSWindow {
 public:
-    FinderWindow() : BSWindow("finder", "Finder", {80.0f, 65.0f, 680.0f, 430.0f}) {
+    FinderWindow() : BSWindow("finder", "Finder", {70.0f, 55.0f, 650.0f, 410.0f}) {
         currentPath_ = fs::current_path();
         refresh();
     }
@@ -37,8 +40,10 @@ public:
         }
     }
 
+    const std::vector<fs::directory_entry>& entries() const noexcept { return entries_; }
+
     void renderContent() override {
-        ImGui::BeginChild("Sidebar", ImVec2(150, 0), true);
+        ImGui::BeginChild("Sidebar", ImVec2(145, 0), true);
         ImGui::TextDisabled("Favorites");
         if (ImGui::Selectable("Home")) {
             if (const char* home = std::getenv("HOME")) {
@@ -109,9 +114,9 @@ private:
 
 class TerminalWindow : public BSWindow {
 public:
-    TerminalWindow() : BSWindow("terminal", "Terminal - zsh - 80x24", {220.0f, 140.0f, 600.0f, 360.0f}) {
-        history_.push_back("BriansSoftwareOSX Darwin-Compatible Clean-Room Shell v0.1.0");
-        history_.push_back("Type 'help', 'uname', 'macho', or 'clear'.");
+    TerminalWindow() : BSWindow("terminal", "Terminal", {210.0f, 130.0f, 580.0f, 350.0f}) {
+        history_.push_back("BriansSoftwareOSX Darwin-Compatible Clean-Room Shell v0.2.0");
+        history_.push_back("Type 'help', 'uname', 'macho', 'version', or 'clear'.");
     }
 
     void renderContent() override {
@@ -143,9 +148,11 @@ public:
 private:
     void execute(const std::string& cmd) {
         if (cmd == "help") {
-            history_.push_back("Available commands: help, uname, macho, clear");
+            history_.push_back("Available commands: help, uname, macho, version, clear");
         } else if (cmd == "uname") {
-            history_.push_back("BriansSoftwareOSX 0.1.0 Clean-Room Kernel (AGPL-3.0-or-later)");
+            history_.push_back("BriansSoftwareOSX 0.2.0 Clean-Room Kernel (AGPL-3.0-or-later)");
+        } else if (cmd == "version") {
+            history_.push_back("BriansSoftwareOSX v0.2.0 (Aqua Compositor + Spotlight + BSAppKit)");
         } else if (cmd == "macho") {
             bosx::kernel::macho::MachHeader64 hdr{};
             hdr.magic = bosx::kernel::macho::MH_MAGIC_64;
@@ -167,19 +174,96 @@ private:
     bool scrollToBottom_ = false;
 };
 
-class SettingsWindow : public BSWindow {
+class TextEditWindow : public BSWindow {
 public:
-    SettingsWindow() : BSWindow("settings", "System Settings", {310.0f, 110.0f, 520.0f, 340.0f}) {
+    TextEditWindow() : BSWindow("textedit", "TextEdit", {340.0f, 160.0f, 520.0f, 340.0f}) {
+        setVisible(false);
+        std::snprintf(pathBuf_, sizeof(pathBuf_), "/tmp/bosx_note.txt");
+        std::snprintf(textBuf_, sizeof(textBuf_),
+            "// SPDX-License-Identifier: AGPL-3.0-or-later\nWelcome to BriansSoftwareOSX v0.2.0 TextEdit!\n");
+    }
+
+    void renderContent() override {
+        ImGui::SetNextItemWidth(280.0f);
+        ImGui::InputText("##SavePath", pathBuf_, sizeof(pathBuf_));
+        ImGui::SameLine();
+        if (ImGui::Button("Save")) {
+            std::ofstream out(pathBuf_);
+            if (out) {
+                out << textBuf_;
+                status_ = "Saved!";
+            } else {
+                status_ = "Save failed";
+            }
+        }
+        ImGui::SameLine();
+        ImGui::TextDisabled("%zu chars  %s", std::strlen(textBuf_), status_.c_str());
+
+        ImGui::InputTextMultiline("##Editor", textBuf_, sizeof(textBuf_), ImVec2(-1, -1));
+    }
+
+private:
+    char pathBuf_[256] = {0};
+    char textBuf_[16384] = {0};
+    std::string status_;
+};
+
+class ActivityMonitorWindow : public BSWindow {
+public:
+    ActivityMonitorWindow(std::vector<BSWindow*>& allWindows)
+        : BSWindow("activity", "Activity Monitor", {280.0f, 95.0f, 540.0f, 340.0f}), windows_(allWindows) {
         setVisible(false);
     }
 
     void renderContent() override {
-        ImGui::Text("BriansSoftwareOSX v0.1.0");
+        float fps = ImGui::GetIO().Framerate;
+        fpsHistory_[fpsIdx_] = fps;
+        fpsIdx_ = (fpsIdx_ + 1) % 90;
+
+        ImGui::Text("Compositor Frame Rate: %.1f FPS (%.2f ms/frame)", fps, fps > 0.0f ? 1000.0f / fps : 0.0f);
+        ImGui::PlotLines("##FPSGraph", fpsHistory_, 90, fpsIdx_, "FPS", 0.0f, 144.0f, ImVec2(-1, 60));
+        ImGui::Separator();
+
+        if (ImGui::BeginTable("ProcTable", 3, ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerV)) {
+            ImGui::TableSetupColumn("Process Name");
+            ImGui::TableSetupColumn("State");
+            ImGui::TableSetupColumn("Bundle ID");
+            ImGui::TableHeadersRow();
+
+            for (auto* w : windows_) {
+                ImGui::TableNextRow();
+                ImGui::TableSetColumnIndex(0);
+                ImGui::TextUnformatted(w->title().c_str());
+                ImGui::TableSetColumnIndex(1);
+                if (!w->isVisible()) ImGui::TextDisabled("Inactive");
+                else if (w->isMinimized()) ImGui::TextColored(ImVec4(1.0f, 0.8f, 0.2f, 1.0f), "Minimized");
+                else ImGui::TextColored(ImVec4(0.3f, 0.9f, 0.4f, 1.0f), "Running");
+                ImGui::TableSetColumnIndex(2);
+                ImGui::Text("com.brianssoftware.osx.%s", w->id().c_str());
+            }
+            ImGui::EndTable();
+        }
+    }
+
+private:
+    std::vector<BSWindow*>& windows_;
+    float fpsHistory_[90] = {60.0f};
+    int fpsIdx_ = 0;
+};
+
+class SettingsWindow : public BSWindow {
+public:
+    SettingsWindow() : BSWindow("settings", "System Settings", {310.0f, 110.0f, 500.0f, 320.0f}) {
+        setVisible(false);
+    }
+
+    void renderContent() override {
+        ImGui::Text("BriansSoftwareOSX v0.2.0");
         ImGui::Separator();
         ImGui::BulletText("License: GNU AGPL-3.0-or-later");
         ImGui::BulletText("Compliance: 100%% Clean-Room Implementation");
-        ImGui::BulletText("Frameworks: BSFoundation + BSAppKit (C++20)");
-        ImGui::BulletText("Compositor: Aqua-Inspired SDL2 + Dear ImGui");
+        ImGui::BulletText("Window Controls: Aqua Traffic-Light Buttons");
+        ImGui::BulletText("Launcher: Spotlight Search (Ctrl+Space / Cmd+Space)");
         ImGui::Separator();
         ImGui::ColorEdit3("Desktop Wallpaper Tint", wallpaperColor_);
     }
@@ -187,8 +271,61 @@ public:
     const float* wallpaperColor() const noexcept { return wallpaperColor_; }
 
 private:
-    float wallpaperColor_[3] = {0.11f, 0.24f, 0.44f};
+    float wallpaperColor_[3] = {0.10f, 0.22f, 0.42f};
 };
+
+namespace {
+bool containsCaseInsensitive(const std::string& haystack, const std::string& needle) {
+    if (needle.empty()) return true;
+    auto it = std::search(
+        haystack.begin(), haystack.end(),
+        needle.begin(), needle.end(),
+        [](char a, char b) {
+            return std::tolower(static_cast<unsigned char>(a)) == std::tolower(static_cast<unsigned char>(b));
+        }
+    );
+    return it != haystack.end();
+}
+
+void renderTrafficLights(BSWindow* w, ImGuiViewport* vp) {
+    ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 8.0f);
+
+    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.95f, 0.30f, 0.28f, 1.0f));
+    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(1.0f, 0.42f, 0.40f, 1.0f));
+    if (ImGui::Button(("##close_" + w->id().str()).c_str(), ImVec2(14, 14))) {
+        w->setVisible(false);
+    }
+    ImGui::PopStyleColor(2);
+
+    ImGui::SameLine(0.0f, 6.0f);
+    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.96f, 0.74f, 0.18f, 1.0f));
+    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(1.0f, 0.84f, 0.30f, 1.0f));
+    if (ImGui::Button(("##min_" + w->id().str()).c_str(), ImVec2(14, 14))) {
+        w->setMinimized(true);
+    }
+    ImGui::PopStyleColor(2);
+
+    ImGui::SameLine(0.0f, 6.0f);
+    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.20f, 0.78f, 0.35f, 1.0f));
+    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.32f, 0.90f, 0.46f, 1.0f));
+    if (ImGui::Button(("##zoom_" + w->id().str()).c_str(), ImVec2(14, 14))) {
+        if (!w->isZoomed()) {
+            w->setSavedFrame(w->frame());
+            w->frame() = {12.0f, 34.0f, vp->Size.x - 24.0f, vp->Size.y - 115.0f};
+            w->setZoomed(true);
+        } else {
+            w->frame() = w->savedFrame();
+            w->setZoomed(false);
+        }
+    }
+    ImGui::PopStyleColor(2);
+    ImGui::PopStyleVar();
+
+    ImGui::SameLine(0.0f, 12.0f);
+    ImGui::TextDisabled("%s", w->title().c_str());
+    ImGui::Separator();
+}
+} // namespace
 
 int main(int argc, char** argv) {
     bool headless = false;
@@ -209,7 +346,7 @@ int main(int argc, char** argv) {
 
     Uint32 winFlags = headless ? SDL_WINDOW_HIDDEN : (SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI);
     SDL_Window* window = SDL_CreateWindow(
-        "BriansSoftwareOSX Desktop Compositor",
+        "BriansSoftwareOSX v0.2.0 Desktop Compositor",
         SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
         1280, 800, winFlags
     );
@@ -238,22 +375,29 @@ int main(int argc, char** argv) {
 
     ImGui::StyleColorsDark();
     ImGuiStyle& style = ImGui::GetStyle();
-    style.WindowRounding = 10.0f;
-    style.ChildRounding = 6.0f;
+    style.WindowRounding = 11.0f;
+    style.ChildRounding = 7.0f;
     style.FrameRounding = 6.0f;
-    style.PopupRounding = 8.0f;
+    style.PopupRounding = 9.0f;
     style.WindowBorderSize = 1.0f;
-    style.Colors[ImGuiCol_TitleBg] = ImVec4(0.16f, 0.17f, 0.20f, 0.95f);
-    style.Colors[ImGuiCol_TitleBgActive] = ImVec4(0.22f, 0.24f, 0.29f, 0.98f);
-    style.Colors[ImGuiCol_WindowBg] = ImVec4(0.13f, 0.14f, 0.17f, 0.94f);
+    style.Colors[ImGuiCol_TitleBg] = ImVec4(0.15f, 0.16f, 0.19f, 0.95f);
+    style.Colors[ImGuiCol_TitleBgActive] = ImVec4(0.21f, 0.23f, 0.28f, 0.98f);
+    style.Colors[ImGuiCol_WindowBg] = ImVec4(0.12f, 0.13f, 0.16f, 0.94f);
 
     ImGui_ImplSDL2_InitForSDLRenderer(window, renderer);
     ImGui_ImplSDLRenderer2_Init(renderer);
 
+    std::vector<BSWindow*> windows;
     FinderWindow finder;
     TerminalWindow terminal;
+    TextEditWindow textEdit;
+    ActivityMonitorWindow activity(windows);
     SettingsWindow settings;
-    std::vector<BSWindow*> windows = {&finder, &terminal, &settings};
+    windows = {&finder, &terminal, &textEdit, &activity, &settings};
+
+    bool spotlightOpen = false;
+    bool focusSpotlight = false;
+    char spotlightQuery[128] = {0};
 
     bool running = true;
     int frameCount = 0;
@@ -264,6 +408,14 @@ int main(int argc, char** argv) {
             ImGui_ImplSDL2_ProcessEvent(&event);
             if (event.type == SDL_QUIT) {
                 running = false;
+            } else if (event.type == SDL_KEYDOWN) {
+                bool mod = (event.key.keysym.mod & KMOD_CTRL) || (event.key.keysym.mod & KMOD_GUI);
+                if (mod && event.key.keysym.sym == SDLK_SPACE) {
+                    spotlightOpen = !spotlightOpen;
+                    focusSpotlight = spotlightOpen;
+                } else if (event.key.keysym.sym == SDLK_ESCAPE && spotlightOpen) {
+                    spotlightOpen = false;
+                }
             }
         }
 
@@ -272,6 +424,8 @@ int main(int argc, char** argv) {
         ImGui_ImplSDLRenderer2_NewFrame();
         ImGui_ImplSDL2_NewFrame();
         ImGui::NewFrame();
+
+        ImGuiViewport* vp = ImGui::GetMainViewport();
 
         if (ImGui::BeginMainMenuBar()) {
             if (ImGui::BeginMenu("BOSX")) {
@@ -290,10 +444,10 @@ int main(int argc, char** argv) {
             }
 
             if (ImGui::BeginMenu(BSApplication::shared().activeAppName().c_str())) {
-                if (ImGui::MenuItem("Hide Window", "Cmd+H")) {
+                if (ImGui::MenuItem("Minimize Active", "Cmd+M")) {
                     for (auto* w : windows) {
                         if (w->title() == BSApplication::shared().activeAppName()) {
-                            w->setVisible(false);
+                            w->setMinimized(true);
                         }
                     }
                 }
@@ -304,14 +458,17 @@ int main(int argc, char** argv) {
                 if (ImGui::MenuItem("New Finder Window", "Cmd+N")) {
                     finder.setVisible(true);
                 }
+                if (ImGui::MenuItem("New TextEdit Document")) {
+                    textEdit.setVisible(true);
+                }
                 ImGui::EndMenu();
             }
 
             if (ImGui::BeginMenu("Window")) {
                 for (auto* w : windows) {
-                    bool vis = w->isVisible();
-                    if (ImGui::MenuItem(w->title().c_str(), nullptr, &vis)) {
-                        w->setVisible(vis);
+                    bool active = w->isVisible() && !w->isMinimized();
+                    if (ImGui::MenuItem(w->title().c_str(), nullptr, &active)) {
+                        w->setVisible(active);
                     }
                 }
                 ImGui::EndMenu();
@@ -320,33 +477,94 @@ int main(int argc, char** argv) {
             std::time_t now = std::time(nullptr);
             char timeStr[64];
             std::strftime(timeStr, sizeof(timeStr), "%a %b %d  %I:%M %p", std::localtime(&now));
-            float textWidth = ImGui::CalcTextSize(timeStr).x;
-            ImGui::SetCursorPosX(ImGui::GetWindowWidth() - textWidth - 16.0f);
+            float rightWidth = ImGui::CalcTextSize(timeStr).x + 95.0f;
+            ImGui::SetCursorPosX(ImGui::GetWindowWidth() - rightWidth);
+
+            if (ImGui::SmallButton("Spotlight")) {
+                spotlightOpen = !spotlightOpen;
+                focusSpotlight = spotlightOpen;
+            }
+            ImGui::SameLine();
             ImGui::TextUnformatted(timeStr);
 
             ImGui::EndMainMenuBar();
         }
 
         for (auto* w : windows) {
-            if (!w->isVisible()) continue;
+            if (!w->isVisible() || w->isMinimized()) continue;
             bool open = w->isVisible();
-            ImGui::SetNextWindowPos(ImVec2(w->frame().x, w->frame().y), ImGuiCond_FirstUseEver);
-            ImGui::SetNextWindowSize(ImVec2(w->frame().width, w->frame().height), ImGuiCond_FirstUseEver);
-            if (ImGui::Begin(w->title().c_str(), &open)) {
+            ImGui::SetNextWindowPos(ImVec2(w->frame().x, w->frame().y), w->isZoomed() ? ImGuiCond_Always : ImGuiCond_FirstUseEver);
+            ImGui::SetNextWindowSize(ImVec2(w->frame().width, w->frame().height), w->isZoomed() ? ImGuiCond_Always : ImGuiCond_FirstUseEver);
+
+            if (ImGui::Begin(w->title().c_str(), &open, ImGuiWindowFlags_NoCollapse)) {
                 if (ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows)) {
                     BSApplication::shared().setActiveAppName(w->title());
                 }
+                if (!w->isZoomed()) {
+                    ImVec2 pos = ImGui::GetWindowPos();
+                    ImVec2 sz = ImGui::GetWindowSize();
+                    w->frame() = {pos.x, pos.y, sz.x, sz.y};
+                }
+                renderTrafficLights(w, vp);
                 w->renderContent();
             }
             ImGui::End();
             w->setVisible(open);
         }
 
-        ImGuiViewport* vp = ImGui::GetMainViewport();
-        float dockWidth = 360.0f;
-        float dockHeight = 56.0f;
+        if (spotlightOpen) {
+            float spWidth = 480.0f;
+            ImGui::SetNextWindowPos(ImVec2((vp->Size.x - spWidth) * 0.5f, 110.0f), ImGuiCond_Always);
+            ImGui::SetNextWindowSize(ImVec2(spWidth, 0.0f), ImGuiCond_Always);
+            ImGuiWindowFlags spFlags = ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize |
+                                       ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings;
+            ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 14.0f);
+            ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.14f, 0.16f, 0.21f, 0.96f));
+            if (ImGui::Begin("##Spotlight", nullptr, spFlags)) {
+                if (focusSpotlight) {
+                    ImGui::SetKeyboardFocusHere();
+                    focusSpotlight = false;
+                }
+                ImGui::SetNextItemWidth(-1);
+                ImGui::InputTextWithHint("##SpotlightInput", "Spotlight Search (Apps & Workspace Files)...", spotlightQuery, sizeof(spotlightQuery));
+                ImGui::Separator();
+
+                std::string q(spotlightQuery);
+                for (auto* w : windows) {
+                    if (containsCaseInsensitive(w->title().str(), q)) {
+                        std::string itemLabel = std::string("[App] ") + w->title().c_str();
+                        if (ImGui::Selectable(itemLabel.c_str())) {
+                            w->setVisible(true);
+                            BSApplication::shared().setActiveAppName(w->title());
+                            spotlightOpen = false;
+                            spotlightQuery[0] = '\0';
+                        }
+                    }
+                }
+                if (!q.empty()) {
+                    for (const auto& entry : finder.entries()) {
+                        std::string fname = entry.path().filename().string();
+                        if (containsCaseInsensitive(fname, q)) {
+                            std::string fileLabel = "[File] " + fname;
+                            if (ImGui::Selectable(fileLabel.c_str())) {
+                                finder.setVisible(true);
+                                BSApplication::shared().setActiveAppName("Finder");
+                                spotlightOpen = false;
+                                spotlightQuery[0] = '\0';
+                            }
+                        }
+                    }
+                }
+            }
+            ImGui::End();
+            ImGui::PopStyleColor();
+            ImGui::PopStyleVar();
+        }
+
+        float dockWidth = 540.0f;
+        float dockHeight = 64.0f;
         ImGui::SetNextWindowPos(
-            ImVec2((vp->Size.x - dockWidth) * 0.5f, vp->Size.y - dockHeight - 12.0f),
+            ImVec2((vp->Size.x - dockWidth) * 0.5f, vp->Size.y - dockHeight - 10.0f),
             ImGuiCond_Always
         );
         ImGui::SetNextWindowSize(ImVec2(dockWidth, dockHeight), ImGuiCond_Always);
@@ -354,22 +572,30 @@ int main(int argc, char** argv) {
                                      ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoScrollbar |
                                      ImGuiWindowFlags_NoSavedSettings;
 
-        ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 16.0f);
-        ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.18f, 0.20f, 0.25f, 0.82f));
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 18.0f);
+        ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.18f, 0.20f, 0.25f, 0.84f));
         if (ImGui::Begin("##AquaDock", nullptr, dockFlags)) {
-            if (ImGui::Button("Finder", ImVec2(105, 38))) {
-                finder.setVisible(!finder.isVisible());
-                BSApplication::shared().setActiveAppName("Finder");
-            }
-            ImGui::SameLine();
-            if (ImGui::Button("Terminal", ImVec2(105, 38))) {
-                terminal.setVisible(!terminal.isVisible());
-                BSApplication::shared().setActiveAppName(terminal.title());
-            }
-            ImGui::SameLine();
-            if (ImGui::Button("Settings", ImVec2(105, 38))) {
-                settings.setVisible(!settings.isVisible());
-                BSApplication::shared().setActiveAppName("System Settings");
+            for (size_t i = 0; i < windows.size(); ++i) {
+                BSWindow* w = windows[i];
+                if (i > 0) ImGui::SameLine();
+                ImGui::BeginGroup();
+                if (ImGui::Button(w->title().c_str(), ImVec2(98, 36))) {
+                    if (w->isVisible() && !w->isMinimized()) {
+                        w->setMinimized(true);
+                    } else {
+                        w->setVisible(true);
+                        BSApplication::shared().setActiveAppName(w->title());
+                    }
+                }
+                float btnCenter = ImGui::GetItemRectMin().x + (ImGui::GetItemRectSize().x * 0.5f);
+                if (w->isVisible()) {
+                    ImGui::GetWindowDrawList()->AddCircleFilled(
+                        ImVec2(btnCenter, ImGui::GetItemRectMax().y + 5.0f),
+                        2.5f,
+                        w->isMinimized() ? IM_COL32(245, 190, 50, 255) : IM_COL32(120, 210, 255, 255)
+                    );
+                }
+                ImGui::EndGroup();
             }
         }
         ImGui::End();
