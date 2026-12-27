@@ -28,6 +28,10 @@ struct Arm64CpuState {
     std::array<uint64_t, 31> x{};
     uint64_t sp = 0x16fdf0000ULL;
     uint64_t pc = 0;
+    bool flagN = false;
+    bool flagZ = false;
+    bool flagC = false;
+    bool flagV = false;
     uint64_t instructionsExecuted = 0;
 };
 
@@ -47,7 +51,7 @@ class MachOUserSandbox {
 public:
     bool mapMachO(const uint8_t* buffer, size_t size, const macho::ParsedMachO& parsed);
     uint64_t dispatchSyscall(uint32_t rawSyscallNum, uint64_t arg0, uint64_t arg1, uint64_t arg2);
-    bool executeArm64(uint64_t entryVaddr, size_t maxSteps = 512);
+    bool executeArm64(uint64_t entryVaddr, size_t maxSteps = 1024);
     EmuExecutionResult runBuiltInDemo();
     EmuExecutionResult inspectAndStageFile(const std::string& path);
 
@@ -61,6 +65,8 @@ private:
     uint32_t pid_ = 1001;
 
     void initGuestStack();
+    void updateSubFlags(uint64_t lhs, uint64_t rhs);
+    bool evalCond(uint32_t cond) const;
     bool readGuestMemory(uint64_t vaddr, void* dst, size_t len) const;
     bool writeGuestMemory(uint64_t vaddr, const void* src, size_t len);
 };
