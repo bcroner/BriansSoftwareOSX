@@ -1,0 +1,47 @@
+name: BriansSoftwareOSX CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  build-and-smoke-test:
+    strategy:
+      matrix:
+        os: [macos-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Verify SPDX AGPL-3.0-or-later Headers
+        run: python3 scripts/verify_headers.py
+
+      - name: Clone Dear ImGui
+        run: git clone --depth 1 https://github.com/ocornut/imgui.git ThirdParty/imgui
+
+      - name: Install Dependencies (macOS)
+        if: runner.os == 'macOS'
+        run: brew install sdl2 cmake
+
+      - name: Install Dependencies (Ubuntu)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake g++ libsdl2-dev xvfb
+
+      - name: Configure and Build
+        run: |
+          cmake -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build -j4
+
+      - name: Run Headless Compositor Smoke Test
+        run: |
+          if [ "$RUNNER_OS" == "Linux" ]; then
+            xvfb-run -a ./build/bosx-shell --headless
+          else
+            ./build/bosx-shell --headless
+          fi
