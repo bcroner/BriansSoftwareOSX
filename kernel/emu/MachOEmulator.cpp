@@ -429,6 +429,62 @@ bool MachOUserSandbox::executeArm64(uint64_t entryVaddr, size_t maxSteps) {
     return true;
 }
 
+EmuExecutionResult MachOUserSandbox::runCustomCode(const std::vector<uint32_t>& machineCode, const std::string& dataString) {
+    constexpr uint64_t textBase = 0x100000000ULL;
+    constexpr uint64_t dataOffset = 0x200ULL;
+
+    std::vector<uint8_t> image(sizeof(macho::MachHeader64) + sizeof(macho::SegmentCommand64) + 1024, 0);
+
+    macho::MachHeader64 hdr{};
+    hdr.magic = macho::MH_MAGIC_64;
+    hdr.cputype = macho::CPU_TYPE_ARM64;
+    hdr.filetype = 2;
+    hdr.ncmds = 1;
+    hdr.sizeofcmds = sizeof(macho::SegmentCommand64);
+
+    macho::SegmentCommand64 seg{};
+    seg.cmd = macho::LC_SEGMENT_64;
+    seg.cmdsize = sizeof(macho::SegmentCommand64);
+    std::memcpy(seg.segname, "__TEXT", 6);
+    seg.vmaddr = textBase;
+    seg.vmsize = 0x1000;
+    seg.fileoff = sizeof(macho::MachHeader64) + sizeof(macho::SegmentCommand64);
+    seg.filesize = 1024;
+    seg.maxprot = 5;
+    seg.initprot = 5;
+
+    std::memcpy(image.data(), &hdr, sizeof(hdr));
+    std::memcpy(image.data() + sizeof(hdr), &seg, sizeof(seg));
+    size_t codeBytes = std::min<size_t>(machineCode.size() * sizeof(uint32_t), dataOffset);
+    if (codeBytes > 0) {
+        std::memcpy(image.data() + seg.fileoff, machineCode.data(), codeBytes);
+    }
+    if (!dataString.empty()) {
+        size_t strBytes = std::min<size_t>(dataString.size(), 511);
+        std::memcpy(image.data() + seg.fileoff + dataOffset, dataString.data(), strBytes);
+    }
+
+    auto parsed = macho::parseMachO64(image.data(), image.size());
+    EmuExecutionResult res{};
+    if (!mapMachO(image.data(), image.size(), parsed)) return res;
+
+    // Pre-populate X1 with pointer to guest string buffer (0x100000200) for convenience
+    cpu_.x[1] = textBase + dataOffset;
+
+    if (!executeArm64(textBase)) return res;
+
+    res.ok = true;
+    res.exitCode = exitCode_;
+    res.pid = pid_;
+    res.entryPoint = textBase;
+    res.instructionsExecuted = cpu_.instructionsExecuted;
+    res.mappedBytes = 0x1000 + 0x20000;
+    res.finalCpu = cpu_;
+    res.stdoutLog = stdoutBuf_;
+    res.traceLog = trace_;
+    return res;
+}
+
 EmuExecutionResult MachOUserSandbox::runBuiltInDemo() {
     const char msg[] = "ARM64 v0.7.0 Loop (1..5 = 15) + STR/LDR Stack Spill + B.LE Verified!\n";
     constexpr uint64_t textBase = 0x100000000ULL;

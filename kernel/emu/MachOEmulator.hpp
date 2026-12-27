@@ -53,6 +53,7 @@ public:
     uint64_t dispatchSyscall(uint32_t rawSyscallNum, uint64_t arg0, uint64_t arg1, uint64_t arg2);
     bool executeArm64(uint64_t entryVaddr, size_t maxSteps = 1024);
     EmuExecutionResult runBuiltInDemo();
+    EmuExecutionResult runCustomCode(const std::vector<uint32_t>& machineCode, const std::string& dataString = "");
     EmuExecutionResult inspectAndStageFile(const std::string& path);
 
 private:

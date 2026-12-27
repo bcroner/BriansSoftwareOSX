@@ -5,6 +5,7 @@
 #include "BSAppKit.hpp"
 #include "MachOLoader.hpp"
 #include "MachOEmulator.hpp"
+#include "Arm64Assembler.hpp"
 
 #include <SDL.h>
 #include "imgui.h"
@@ -143,7 +144,7 @@ private:
 class TerminalWindow : public BSWindow {
 public:
     TerminalWindow() : BSWindow("terminal", "Terminal", {210.0f, 130.0f, 580.0f, 350.0f}) {
-        history_.push_back("BriansSoftwareOSX Darwin-Compatible Clean-Room Shell v0.7.0");
+        history_.push_back("BriansSoftwareOSX Darwin-Compatible Clean-Room Shell v0.8.0");
         history_.push_back("Type 'help', 'uname', 'macho', 'version', or 'clear'.");
     }
 
@@ -180,7 +181,7 @@ private:
         } else if (cmd == "uname") {
             history_.push_back("BriansSoftwareOSX 0.2.0 Clean-Room Kernel (AGPL-3.0-or-later)");
         } else if (cmd == "version") {
-            history_.push_back("BriansSoftwareOSX v0.7.0 (Aqua Compositor + Spotlight + BSAppKit)");
+            history_.push_back("BriansSoftwareOSX v0.8.0 (Aqua Compositor + Spotlight + BSAppKit)");
         } else if (cmd == "macho" || cmd.rfind("macho ", 0) == 0) {
             std::string target = (cmd.size() > 6) ? cmd.substr(6) : "./build/bosx-shell";
             auto parsed = bosx::kernel::macho::parseMachO64File(target);
@@ -225,7 +226,7 @@ public:
         setVisible(false);
         std::snprintf(pathBuf_, sizeof(pathBuf_), "/tmp/bosx_note.txt");
         std::snprintf(textBuf_, sizeof(textBuf_),
-            "// SPDX-License-Identifier: AGPL-3.0-or-later\nWelcome to BriansSoftwareOSX v0.7.0 TextEdit!\n");
+            "// SPDX-License-Identifier: AGPL-3.0-or-later\nWelcome to BriansSoftwareOSX v0.8.0 TextEdit!\n");
     }
 
     void renderContent() override {
@@ -298,33 +299,81 @@ private:
 
 class CpuInspectorWindow : public BSWindow {
 public:
-    CpuInspectorWindow() : BSWindow("cpuinspector", "CPU Inspector", {180.0f, 85.0f, 660.0f, 430.0f}) {
+    CpuInspectorWindow() : BSWindow("cpuinspector", "CPU Inspector", {150.0f, 70.0f, 760.0f, 470.0f}) {
         setVisible(false);
-        runDemo();
+        std::snprintf(guestDataBuf_, sizeof(guestDataBuf_), "BriansSoftwareOSX!");
+        std::snprintf(asmBuf_, sizeof(asmBuf_), "%s", R"(// X1 points to guest string buffer (0x100000200)
+// Compute strlen(X1) into X7 using LDRB + CBZ loop:
+MOVZ X7, #0
+strlen_loop:
+LDRB W8, [X1, #0]
+CBZ X8, strlen_done
+ADD X7, X7, #1
+ADD X1, X1, #1
+CMP X7, #64
+B.LT strlen_loop
+strlen_done:
+MOVZ X0, #0
+MOVZ X16, #1
+SVC #0x80
+)");
+        runCustomAsm();
     }
 
     void runDemo() {
+        asmError_.clear();
         bosx::kernel::emu::MachOUserSandbox sandbox;
         lastResult_ = sandbox.runBuiltInDemo();
     }
 
+    void runCustomAsm() {
+        auto assembled = bosx::kernel::emu::assembleArm64Text(asmBuf_);
+        if (!assembled.ok) {
+            asmError_ = assembled.errorMessage;
+            return;
+        }
+        asmError_.clear();
+        bosx::kernel::emu::MachOUserSandbox sandbox;
+        lastResult_ = sandbox.runCustomCode(assembled.machineCode, guestDataBuf_);
+    }
+
     void renderContent() override {
-        if (ImGui::Button("Run ARM64 Subroutine Demo")) {
+        if (ImGui::Button("Assemble & Execute")) {
+            runCustomAsm();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Run Built-In Loop Demo")) {
             runDemo();
         }
         ImGui::SameLine();
-        ImGui::Text("PC: 0x%llx | SP: 0x%llx | Executed: %llu insns | Exit: %d",
+        ImGui::Text("PC: 0x%llx | Insns: %llu | NZCV: %d%d%d%d",
             static_cast<unsigned long long>(lastResult_.finalCpu.pc),
-            static_cast<unsigned long long>(lastResult_.finalCpu.sp),
             static_cast<unsigned long long>(lastResult_.instructionsExecuted),
-            lastResult_.exitCode);
+            lastResult_.finalCpu.flagN ? 1 : 0,
+            lastResult_.finalCpu.flagZ ? 1 : 0,
+            lastResult_.finalCpu.flagC ? 1 : 0,
+            lastResult_.finalCpu.flagV ? 1 : 0);
+
+        if (!asmError_.empty()) {
+            ImGui::TextColored(ImVec4(1.0f, 0.35f, 0.35f, 1.0f), "Assembler Error: %s", asmError_.c_str());
+        }
         ImGui::Separator();
 
-        ImGui::BeginChild("RegPane", ImVec2(270, 0), true);
-        ImGui::TextDisabled("AArch64 Registers (X0 - X30)");
+        ImGui::BeginChild("AsmPane", ImVec2(260, 0), true);
+        ImGui::TextDisabled("Guest String @ X1 (0x100000200)");
+        ImGui::SetNextItemWidth(-1);
+        ImGui::InputText("##GuestStr", guestDataBuf_, sizeof(guestDataBuf_));
+        ImGui::Separator();
+        ImGui::TextDisabled("Interactive ARM64 Assembly");
+        ImGui::InputTextMultiline("##AsmEditor", asmBuf_, sizeof(asmBuf_), ImVec2(-1, -1));
+        ImGui::EndChild();
+
+        ImGui::SameLine();
+        ImGui::BeginChild("RegPane", ImVec2(230, 0), true);
+        ImGui::TextDisabled("Registers (X0 - X30)");
         ImGui::Separator();
         if (ImGui::BeginTable("RegTable", 2, ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerV)) {
-            ImGui::TableSetupColumn("Reg", ImGuiTableColumnFlags_WidthFixed, 55.0f);
+            ImGui::TableSetupColumn("Reg", ImGuiTableColumnFlags_WidthFixed, 52.0f);
             ImGui::TableSetupColumn("64-Bit Value");
             ImGui::TableHeadersRow();
             for (int i = 0; i < 31; ++i) {
@@ -342,7 +391,7 @@ public:
 
         ImGui::SameLine();
         ImGui::BeginChild("TracePane", ImVec2(0, 0), true);
-        ImGui::TextDisabled("Instruction & Syscall Execution Trace");
+        ImGui::TextDisabled("Execution & Syscall Trace");
         ImGui::Separator();
         for (const auto& line : lastResult_.traceLog) {
             ImGui::TextWrapped("%s", line.c_str());
@@ -355,6 +404,9 @@ public:
     }
 
 private:
+    char guestDataBuf_[256] = {0};
+    char asmBuf_[4096] = {0};
+    std::string asmError_;
     bosx::kernel::emu::EmuExecutionResult lastResult_{};
 };
 
@@ -365,7 +417,7 @@ public:
     }
 
     void renderContent() override {
-        ImGui::Text("BriansSoftwareOSX v0.7.0");
+        ImGui::Text("BriansSoftwareOSX v0.8.0");
         ImGui::Separator();
         ImGui::BulletText("License: GNU AGPL-3.0-or-later");
         ImGui::BulletText("Compliance: 100%% Clean-Room Implementation");
@@ -453,7 +505,7 @@ int main(int argc, char** argv) {
 
     Uint32 winFlags = headless ? SDL_WINDOW_HIDDEN : (SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI);
     SDL_Window* window = SDL_CreateWindow(
-        "BriansSoftwareOSX v0.7.0 Desktop Compositor",
+        "BriansSoftwareOSX v0.8.0 Desktop Compositor",
         SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
         1280, 800, winFlags
     );

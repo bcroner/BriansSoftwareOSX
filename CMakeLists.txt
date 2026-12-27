@@ -13,6 +13,7 @@ find_package(SDL2 REQUIRED)
 add_library(bosx_macho STATIC
     kernel/macho/MachOLoader.cpp
     kernel/emu/MachOEmulator.cpp
+    kernel/emu/Arm64Assembler.cpp
 )
 target_include_directories(bosx_macho PUBLIC
     kernel/macho
