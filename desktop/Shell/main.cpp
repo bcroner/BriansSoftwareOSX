@@ -88,8 +88,12 @@ public:
                 if (ImGui::Selectable(label.c_str(), false, ImGuiSelectableFlags_SpanAllColumns)) {
                     if (isDir) {
                         currentPath_ = entry.path();
+                        selectedMachO_ = {};
                         refresh();
                         break;
+                    } else {
+                        selectedFileName_ = name;
+                        selectedMachO_ = bosx::kernel::macho::parseMachO64File(entry.path().string());
                     }
                 }
                 ImGui::TableSetColumnIndex(1);
@@ -104,18 +108,41 @@ public:
             }
             ImGui::EndTable();
         }
+        if (selectedMachO_.valid) {
+            ImGui::Separator();
+            ImGui::TextColored(ImVec4(0.4f, 0.85f, 1.0f, 1.0f),
+                "Mach-O 64 Inspector: %s | Arch: %s%s | Entry: 0x%llx | Segments: %u | Dylibs: %zu",
+                selectedFileName_.c_str(),
+                selectedMachO_.archName.c_str(),
+                selectedMachO_.isUniversalFat ? " (Universal Fat)" : "",
+                static_cast<unsigned long long>(selectedMachO_.entryOffset),
+                selectedMachO_.segmentCount,
+                selectedMachO_.dylibs.size());
+            for (const auto& seg : selectedMachO_.segments) {
+                ImGui::BulletText("Segment %-12s vmaddr=0x%llx vmsize=0x%llx (%u sections)",
+                    seg.name.c_str(),
+                    static_cast<unsigned long long>(seg.vmaddr),
+                    static_cast<unsigned long long>(seg.vmsize),
+                    seg.nsects);
+            }
+            for (const auto& dl : selectedMachO_.dylibs) {
+                ImGui::BulletText("Dylib: %s", dl.c_str());
+            }
+        }
         ImGui::EndChild();
     }
 
 private:
     fs::path currentPath_;
     std::vector<fs::directory_entry> entries_;
+    std::string selectedFileName_;
+    bosx::kernel::macho::ParsedMachO selectedMachO_;
 };
 
 class TerminalWindow : public BSWindow {
 public:
     TerminalWindow() : BSWindow("terminal", "Terminal", {210.0f, 130.0f, 580.0f, 350.0f}) {
-        history_.push_back("BriansSoftwareOSX Darwin-Compatible Clean-Room Shell v0.2.0");
+        history_.push_back("BriansSoftwareOSX Darwin-Compatible Clean-Room Shell v0.3.0");
         history_.push_back("Type 'help', 'uname', 'macho', 'version', or 'clear'.");
     }
 
@@ -152,16 +179,33 @@ private:
         } else if (cmd == "uname") {
             history_.push_back("BriansSoftwareOSX 0.2.0 Clean-Room Kernel (AGPL-3.0-or-later)");
         } else if (cmd == "version") {
-            history_.push_back("BriansSoftwareOSX v0.2.0 (Aqua Compositor + Spotlight + BSAppKit)");
-        } else if (cmd == "macho") {
-            bosx::kernel::macho::MachHeader64 hdr{};
-            hdr.magic = bosx::kernel::macho::MH_MAGIC_64;
-            hdr.cputype = bosx::kernel::macho::CPU_TYPE_ARM64;
-            auto parsed = bosx::kernel::macho::parseMachO64(
-                reinterpret_cast<const uint8_t*>(&hdr), sizeof(hdr));
-            history_.push_back(parsed.valid
-                ? "Mach-O 64-bit parser self-test: PASSED (MH_MAGIC_64 verified)"
-                : "Mach-O 64-bit parser self-test: FAILED");
+            history_.push_back("BriansSoftwareOSX v0.3.0 (Aqua Compositor + Spotlight + BSAppKit)");
+        } else if (cmd == "macho" || cmd.rfind("macho ", 0) == 0) {
+            std::string target = (cmd.size() > 6) ? cmd.substr(6) : "./build/bosx-shell";
+            auto parsed = bosx::kernel::macho::parseMachO64File(target);
+            if (!parsed.valid) {
+                history_.push_back("Mach-O 64: Not a valid 64-bit Mach-O binary -> " + target);
+            } else {
+                char buf[256];
+                std::snprintf(buf, sizeof(buf),
+                    "Mach-O 64 [%s]: arch=%s%s entry=0x%llx segments=%u dylibs=%zu",
+                    target.c_str(), parsed.archName.c_str(),
+                    parsed.isUniversalFat ? " (FAT)" : "",
+                    static_cast<unsigned long long>(parsed.entryOffset),
+                    parsed.segmentCount, parsed.dylibs.size());
+                history_.push_back(buf);
+                for (const auto& seg : parsed.segments) {
+                    char sbuf[192];
+                    std::snprintf(sbuf, sizeof(sbuf), "  [LC_SEGMENT_64] %-12s vm=0x%llx size=0x%llx",
+                        seg.name.c_str(),
+                        static_cast<unsigned long long>(seg.vmaddr),
+                        static_cast<unsigned long long>(seg.vmsize));
+                    history_.push_back(sbuf);
+                }
+                for (const auto& dl : parsed.dylibs) {
+                    history_.push_back("  [LC_LOAD_DYLIB] " + dl);
+                }
+            }
         } else if (cmd == "clear") {
             history_.clear();
         } else if (!cmd.empty()) {
@@ -180,7 +224,7 @@ public:
         setVisible(false);
         std::snprintf(pathBuf_, sizeof(pathBuf_), "/tmp/bosx_note.txt");
         std::snprintf(textBuf_, sizeof(textBuf_),
-            "// SPDX-License-Identifier: AGPL-3.0-or-later\nWelcome to BriansSoftwareOSX v0.2.0 TextEdit!\n");
+            "// SPDX-License-Identifier: AGPL-3.0-or-later\nWelcome to BriansSoftwareOSX v0.3.0 TextEdit!\n");
     }
 
     void renderContent() override {
@@ -258,7 +302,7 @@ public:
     }
 
     void renderContent() override {
-        ImGui::Text("BriansSoftwareOSX v0.2.0");
+        ImGui::Text("BriansSoftwareOSX v0.3.0");
         ImGui::Separator();
         ImGui::BulletText("License: GNU AGPL-3.0-or-later");
         ImGui::BulletText("Compliance: 100%% Clean-Room Implementation");
@@ -346,7 +390,7 @@ int main(int argc, char** argv) {
 
     Uint32 winFlags = headless ? SDL_WINDOW_HIDDEN : (SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI);
     SDL_Window* window = SDL_CreateWindow(
-        "BriansSoftwareOSX v0.2.0 Desktop Compositor",
+        "BriansSoftwareOSX v0.3.0 Desktop Compositor",
         SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
         1280, 800, winFlags
     );
