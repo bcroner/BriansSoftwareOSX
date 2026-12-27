@@ -2,7 +2,7 @@
 # Copyright (C) 2026 Brian Croner - BriansSoftwareOSX
 
 cmake_minimum_required(VERSION 3.20)
-project(BriansSoftwareOSX VERSION 0.1.0 LANGUAGES C CXX)
+project(BriansSoftwareOSX VERSION 0.4.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -12,9 +12,11 @@ find_package(SDL2 REQUIRED)
 
 add_library(bosx_macho STATIC
     kernel/macho/MachOLoader.cpp
+    kernel/emu/MachOEmulator.cpp
 )
 target_include_directories(bosx_macho PUBLIC
     kernel/macho
+    kernel/emu
 )
 
 set(IMGUI_DIR "${CMAKE_SOURCE_DIR}/ThirdParty/imgui")
@@ -39,6 +41,7 @@ target_include_directories(bosx-shell PRIVATE
     frameworks/Foundation/include
     frameworks/AppKit/include
     kernel/macho
+    kernel/emu
     ${SDL2_INCLUDE_DIRS}
 )
 target_link_libraries(bosx-shell PRIVATE

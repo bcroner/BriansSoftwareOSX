@@ -1,0 +1,54 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Brian Croner - BriansSoftwareOSX
+
+#pragma once
+#include "MachOLoader.hpp"
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace bosx::kernel::emu {
+
+constexpr uint32_t DARWIN_SYSCALL_CLASS_UNIX = 0x2000000u;
+constexpr uint32_t SYS_exit   = 1u;
+constexpr uint32_t SYS_read   = 3u;
+constexpr uint32_t SYS_write  = 4u;
+constexpr uint32_t SYS_getpid = 20u;
+
+struct MappedRegion {
+    std::string segname;
+    uint64_t vmaddr = 0;
+    uint64_t vmsize = 0;
+    uint32_t prot = 0;
+    std::vector<uint8_t> memory;
+};
+
+struct EmuExecutionResult {
+    bool ok = false;
+    int exitCode = 0;
+    uint32_t pid = 1001;
+    uint64_t entryPoint = 0;
+    size_t mappedBytes = 0;
+    std::string stdoutLog;
+    std::vector<std::string> traceLog;
+};
+
+class MachOUserSandbox {
+public:
+    bool mapMachO(const uint8_t* buffer, size_t size, const macho::ParsedMachO& parsed);
+    uint64_t dispatchSyscall(uint32_t rawSyscallNum, uint64_t arg0, uint64_t arg1, uint64_t arg2);
+    EmuExecutionResult runBuiltInDemo();
+    EmuExecutionResult inspectAndStageFile(const std::string& path);
+
+private:
+    std::vector<MappedRegion> regions_;
+    std::string stdoutBuf_;
+    std::vector<std::string> trace_;
+    bool exited_ = false;
+    int exitCode_ = 0;
+    uint32_t pid_ = 1001;
+
+    bool readGuestMemory(uint64_t vaddr, void* dst, size_t len) const;
+};
+
+} // namespace bosx::kernel::emu

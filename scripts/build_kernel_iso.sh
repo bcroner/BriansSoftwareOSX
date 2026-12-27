@@ -7,8 +7,16 @@ AS_BIN="${AS_BIN:-x86_64-elf-as}"
 CXX_BIN="${CXX_BIN:-x86_64-elf-g++}"
 LD_BIN="${LD_BIN:-x86_64-elf-ld}"
 
-if ! command -v "$CXX_BIN" >/dev/null 2>&1; then
-  echo "Cross-compiler ($CXX_BIN) not found. Install via: brew install x86_64-elf-gcc grub xorriso qemu"
+if command -v x86_64-elf-grub-mkrescue >/dev/null 2>&1; then
+  MKRESCUE_BIN="x86_64-elf-grub-mkrescue"
+elif command -v grub-mkrescue >/dev/null 2>&1; then
+  MKRESCUE_BIN="grub-mkrescue"
+else
+  MKRESCUE_BIN=""
+fi
+
+if ! command -v "$CXX_BIN" >/dev/null 2>&1 || [ -z "$MKRESCUE_BIN" ]; then
+  echo "Missing toolchain. On macOS run: brew install x86_64-elf-gcc x86_64-elf-grub xorriso qemu"
   exit 1
 fi
 
@@ -21,12 +29,12 @@ cat << 'GRUBEOF' > build/isodir/boot/grub/grub.cfg
 set timeout=0
 set default=0
 
-menuentry "BriansSoftwareOSX Kernel v0.3.0 (AGPL-3.0-or-later)" {
+menuentry "BriansSoftwareOSX Kernel v0.4.0 (AGPL-3.0-or-later)" {
     multiboot2 /boot/bosx-kernel.elf
     boot
 }
 GRUBEOF
 
-grub-mkrescue -o build/bosx-kernel.iso build/isodir
+"$MKRESCUE_BIN" -o build/bosx-kernel.iso build/isodir
 echo "Built bootable ISO: build/bosx-kernel.iso"
 echo "Run in QEMU: qemu-system-x86_64 -cdrom build/bosx-kernel.iso"
