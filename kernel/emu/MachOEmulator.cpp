@@ -249,6 +249,55 @@ bool MachOUserSandbox::executeArm64(uint64_t entryVaddr, size_t maxSteps) {
             continue;
         }
 
+        if ((insn & 0xFE000000u) == 0xB4000000u) {
+            bool isNonZero = ((insn >> 24) & 1u) != 0;
+            uint32_t rt = insn & 0x1Fu;
+            int32_t imm19 = static_cast<int32_t>((insn >> 5) & 0x7FFFFu);
+            if (imm19 & (1 << 18)) imm19 |= ~((1 << 19) - 1);
+            int64_t byteOff = static_cast<int64_t>(imm19) * 4;
+            uint64_t regVal = (rt < 31) ? cpu_.x[rt] : 0;
+            bool taken = isNonZero ? (regVal != 0) : (regVal == 0);
+            if (taken) {
+                cpu_.pc = static_cast<uint64_t>(static_cast<int64_t>(currentPc) + byteOff);
+            }
+            char ibuf[160];
+            std::snprintf(ibuf, sizeof(ibuf), "arm64 [0x%llx]: %s X%u (0x%llx) %s -> 0x%llx",
+                static_cast<unsigned long long>(currentPc), isNonZero ? "CBNZ" : "CBZ", rt,
+                static_cast<unsigned long long>(regVal), taken ? "TAKEN" : "NOT-TAKEN",
+                static_cast<unsigned long long>(cpu_.pc));
+            trace_.push_back(ibuf);
+            continue;
+        }
+
+        if ((insn & 0xFFC00000u) == 0x39000000u || (insn & 0xFFC00000u) == 0x39400000u) {
+            bool isLoad = ((insn >> 22) & 1u) != 0;
+            uint32_t rt = insn & 0x1Fu;
+            uint32_t rn = (insn >> 5) & 0x1Fu;
+            uint64_t imm12 = (insn >> 10) & 0xFFFu;
+            uint64_t addr = readRegOrSp(rn) + imm12;
+
+            if (isLoad) {
+                uint8_t byteVal = 0;
+                readGuestMemory(addr, &byteVal, 1);
+                if (rt < 31) cpu_.x[rt] = static_cast<uint64_t>(byteVal);
+                char ibuf[160];
+                std::snprintf(ibuf, sizeof(ibuf), "arm64 [0x%llx]: LDRB W%u, [0x%llx] (-> 0x%02x '%c')",
+                    static_cast<unsigned long long>(currentPc), rt,
+                    static_cast<unsigned long long>(addr), byteVal,
+                    (byteVal >= 32 && byteVal < 127) ? static_cast<char>(byteVal) : '.');
+                trace_.push_back(ibuf);
+            } else {
+                uint8_t byteVal = (rt < 31) ? static_cast<uint8_t>(cpu_.x[rt] & 0xFFu) : 0;
+                writeGuestMemory(addr, &byteVal, 1);
+                char ibuf[160];
+                std::snprintf(ibuf, sizeof(ibuf), "arm64 [0x%llx]: STRB W%u (0x%02x), [0x%llx]",
+                    static_cast<unsigned long long>(currentPc), rt, byteVal,
+                    static_cast<unsigned long long>(addr));
+                trace_.push_back(ibuf);
+            }
+            continue;
+        }
+
         if ((insn & 0xFFC00000u) == 0xF9000000u || (insn & 0xFFC00000u) == 0xF9400000u) {
             bool isLoad = ((insn >> 22) & 1u) != 0;
             uint32_t rt = insn & 0x1Fu;
