@@ -145,7 +145,7 @@ private:
 class TerminalWindow : public BSWindow {
 public:
     TerminalWindow() : BSWindow("terminal", "Terminal", {210.0f, 130.0f, 580.0f, 350.0f}) {
-        history_.push_back("BriansSoftwareOSX Darwin-Compatible Clean-Room Shell v0.9.0");
+        history_.push_back("BriansSoftwareOSX Darwin-Compatible Clean-Room Shell v1.0.0");
         history_.push_back("Type 'help', 'uname', 'macho', 'version', or 'clear'.");
     }
 
@@ -182,7 +182,7 @@ private:
         } else if (cmd == "uname") {
             history_.push_back("BriansSoftwareOSX 0.2.0 Clean-Room Kernel (AGPL-3.0-or-later)");
         } else if (cmd == "version") {
-            history_.push_back("BriansSoftwareOSX v0.9.0 (Aqua Compositor + Spotlight + BSAppKit)");
+            history_.push_back("BriansSoftwareOSX v1.0.0 (Aqua Compositor + Spotlight + BSAppKit)");
         } else if (cmd == "macho" || cmd.rfind("macho ", 0) == 0) {
             std::string target = (cmd.size() > 6) ? cmd.substr(6) : "./build/bosx-shell";
             auto parsed = bosx::kernel::macho::parseMachO64File(target);
@@ -237,7 +237,7 @@ public:
         setVisible(false);
         std::snprintf(pathBuf_, sizeof(pathBuf_), "/tmp/bosx_note.txt");
         std::snprintf(textBuf_, sizeof(textBuf_),
-            "// SPDX-License-Identifier: AGPL-3.0-or-later\nWelcome to BriansSoftwareOSX v0.9.0 TextEdit!\n");
+            "// SPDX-License-Identifier: AGPL-3.0-or-later\nWelcome to BriansSoftwareOSX v1.0.0 TextEdit!\n");
     }
 
     void renderContent() override {
@@ -478,7 +478,7 @@ public:
     }
 
     void renderContent() override {
-        ImGui::Text("BriansSoftwareOSX v0.9.0");
+        ImGui::Text("BriansSoftwareOSX v1.0.0");
         ImGui::Separator();
         ImGui::BulletText("License: GNU AGPL-3.0-or-later");
         ImGui::BulletText("Compliance: 100%% Clean-Room Implementation");
@@ -566,7 +566,7 @@ int main(int argc, char** argv) {
 
     Uint32 winFlags = headless ? SDL_WINDOW_HIDDEN : (SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI);
     SDL_Window* window = SDL_CreateWindow(
-        "BriansSoftwareOSX v0.9.0 Desktop Compositor",
+        "BriansSoftwareOSX v1.0.0 Desktop Compositor",
         SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
         1280, 800, winFlags
     );

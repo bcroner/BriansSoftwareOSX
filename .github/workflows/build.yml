@@ -39,6 +39,7 @@ jobs:
         run: |
           cmake -B build -DCMAKE_BUILD_TYPE=Release
           cmake --build build -j4
+          ctest --test-dir build --output-on-failure
 
       - name: Run Headless Compositor Smoke Test
         run: |
@@ -54,4 +55,4 @@ jobs:
           AS_BIN=as CXX_BIN=g++ LD_BIN=ld ./scripts/build_kernel_iso.sh
           timeout 8s qemu-system-x86_64 -cdrom build/bosx-kernel.iso -display none -serial stdio > qemu_serial.log || true
           cat qemu_serial.log
-          grep -q "BriansSoftwareOSX Kernel v0.6.0" qemu_serial.log
+          grep -q "BriansSoftwareOSX Kernel v1.0.0" qemu_serial.log

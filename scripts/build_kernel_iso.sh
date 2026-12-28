@@ -29,7 +29,7 @@ cat << 'GRUBEOF' > build/isodir/boot/grub/grub.cfg
 set timeout=0
 set default=0
 
-menuentry "BriansSoftwareOSX Kernel v0.4.0 (AGPL-3.0-or-later)" {
+menuentry "BriansSoftwareOSX Kernel v1.0.0 (AGPL-3.0-or-later)" {
     multiboot2 /boot/bosx-kernel.elf
     boot
 }

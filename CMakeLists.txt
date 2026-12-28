@@ -2,7 +2,7 @@
 # Copyright (C) 2026 Brian Croner - BriansSoftwareOSX
 
 cmake_minimum_required(VERSION 3.20)
-project(BriansSoftwareOSX VERSION 0.9.0 LANGUAGES C CXX)
+project(BriansSoftwareOSX VERSION 1.0.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -53,3 +53,12 @@ target_link_libraries(bosx-shell PRIVATE
     imgui
     ${SDL2_LIBRARIES}
 )
+
+enable_testing()
+add_executable(bosx_tests
+    tests/bosx_tests.cpp
+)
+target_link_libraries(bosx_tests PRIVATE
+    bosx_macho
+)
+add_test(NAME bosx_core_tests COMMAND bosx_tests)

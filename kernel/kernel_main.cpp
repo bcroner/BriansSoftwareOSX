@@ -51,8 +51,8 @@ void vgaWrite(const char* str) {
 extern "C" void kernel_main(uint32_t magic, uint32_t /*mb_addr*/) {
     serialInit();
     if (magic == 0x36D76289u) {
-        const char* msg = "BriansSoftwareOSX Kernel v0.6.0 (AGPL-3.0-or-later) - Mach/BSD IPC & COM1 Ready\n";
-        vgaWrite("BriansSoftwareOSX Kernel v0.6.0 (AGPL-3.0-or-later) - Mach/BSD IPC Ready");
+        const char* msg = "BriansSoftwareOSX Kernel v1.0.0 (AGPL-3.0-or-later) - Mach/BSD IPC & COM1 Ready\n";
+        vgaWrite("BriansSoftwareOSX Kernel v1.0.0 (AGPL-3.0-or-later) - Mach/BSD IPC Ready");
         serialWrite(msg);
     } else {
         vgaWrite("BriansSoftwareOSX Kernel: Invalid Multiboot2 Magic");
