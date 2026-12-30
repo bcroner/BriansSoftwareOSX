@@ -10,6 +10,15 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 find_package(SDL2 REQUIRED)
 
+add_library(bosx_net STATIC
+    deps/BriansSoftwareNet/src/bs_net.c
+    frameworks/Foundation/src/OsxNetBridge.cpp
+)
+target_include_directories(bosx_net PUBLIC
+    frameworks/Foundation/include
+    deps/BriansSoftwareNet/include
+)
+
 add_library(bosx_macho STATIC
     kernel/macho/MachOLoader.cpp
     kernel/emu/MachOEmulator.cpp
@@ -50,6 +59,7 @@ target_include_directories(bosx-shell PRIVATE
 )
 target_link_libraries(bosx-shell PRIVATE
     bosx_macho
+    bosx_net
     imgui
     ${SDL2_LIBRARIES}
 )
@@ -60,5 +70,6 @@ add_executable(bosx_tests
 )
 target_link_libraries(bosx_tests PRIVATE
     bosx_macho
+    bosx_net
 )
 add_test(NAME bosx_core_tests COMMAND bosx_tests)
