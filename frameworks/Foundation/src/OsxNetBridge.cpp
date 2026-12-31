@@ -4,6 +4,7 @@
 #include "OsxNetBridge.hpp"
 #include "HostGateway.hpp"
 #include "bs_net.h"
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <mutex>
@@ -32,20 +33,26 @@ void osx_get_mac(uint8_t mac[6]) {
     for (int i = 0; i < 6; ++i) mac[i] = def[i];
 }
 
+// Real time limits, however fast this computer polls.
+uint32_t osx_now_ms() {
+    using namespace std::chrono;
+    return static_cast<uint32_t>(duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count());
+}
+
 void initLocked() {
     if (g_ready) return;
     bs_net_nic_ops_t ops{
         .send_frame = osx_send_frame,
         .recv_frame = osx_recv_frame,
         .get_mac    = osx_get_mac,
-        .log        = nullptr
+        .log        = nullptr,
+        .now_ms     = osx_now_ms
     };
     bs_net_init(&ops);
     g_ready = true;
 }
 
-// bs_net copies names into fixed buffers without checking them, so only well-formed
-// host names (which fit) are let through.
+// Only well-formed host names are let through.
 bool validHost(const char* host) {
     if (!host || !*host || std::strlen(host) > 253) return false;
     size_t label = 0;
@@ -62,7 +69,7 @@ bool validHost(const char* host) {
     return true;
 }
 
-// The request (method, path, headers) has to fit bs_net's 512-byte buffer.
+// The request (method, path, headers) has to fit in one 1460-byte segment.
 bool validPath(const char* path, size_t hostLen) {
     if (!path || *path != '/') return false;
     size_t n = 0;
@@ -70,7 +77,7 @@ bool validPath(const char* path, size_t hostLen) {
         const unsigned char c = static_cast<unsigned char>(path[n]);
         if (c <= ' ' || c >= 127) return false;  // no spaces, control characters or header injection
     }
-    return n + hostLen + 100 <= 512;
+    return n + hostLen + 100 <= 1460;
 }
 
 } // namespace

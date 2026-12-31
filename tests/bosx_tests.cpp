@@ -474,7 +474,7 @@ int testNetwork() {
     BOSX_ASSERT(bosx::net_http_get("localhost", "/", small, sizeof(small)) == 63 && small[63] == '\0', "small buffer is filled, not overrun");
     BOSX_ASSERT(bosx::net_http_get("localhost", "/a b", small, sizeof(small)) == -3, "space in path");
     BOSX_ASSERT(bosx::net_http_get("localhost", "/\r\nX: y", small, sizeof(small)) == -3, "header injection");
-    BOSX_ASSERT(bosx::net_http_get("localhost", ("/" + std::string(600, 'a')).c_str(), small, sizeof(small)) == -3, "overlong path");
+    BOSX_ASSERT(bosx::net_http_get("localhost", ("/" + std::string(1500, 'a')).c_str(), small, sizeof(small)) == -3, "overlong path");
     bosx::net_set_port_forward(80, 1);  // nothing listens on port 1
     BOSX_ASSERT(bosx::net_http_get("localhost", "/", small, sizeof(small)) == -2, "refused connection");
     bosx::net_set_port_forward(0, 0);
