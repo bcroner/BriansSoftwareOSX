@@ -108,6 +108,6 @@ int main() {
     testMachOLoader();
     testArm64AssemblerAndSandbox();
     testMachIPC();
-    std::printf("All BriansSoftwareOSX v1.0.0 unit tests passed!\n");
+    std::printf("All BriansSoftwareOSX unit tests passed!\n");
     return 0;
 }

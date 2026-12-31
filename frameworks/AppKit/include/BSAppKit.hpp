@@ -37,6 +37,10 @@ public:
     bool isZoomed() const noexcept { return zoomed_; }
     void setZoomed(bool z) noexcept { zoomed_ = z; }
 
+    // Set when frame() was changed in code and the on-screen window has to follow it.
+    bool isFrameDirty() const noexcept { return frameDirty_; }
+    void setFrameDirty(bool d) noexcept { frameDirty_ = d; }
+
     virtual void renderContent() = 0;
 
 protected:
@@ -47,6 +51,7 @@ protected:
     bool visible_ = true;
     bool minimized_ = false;
     bool zoomed_ = false;
+    bool frameDirty_ = false;
 };
 
 class BSApplication {

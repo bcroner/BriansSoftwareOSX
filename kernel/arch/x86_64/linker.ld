@@ -3,24 +3,31 @@
 
 ENTRY(_start)
 
+PHDRS {
+    text   PT_LOAD FLAGS(5);
+    rodata PT_LOAD FLAGS(4);
+    data   PT_LOAD FLAGS(6);
+}
+
 SECTIONS {
     . = 1M;
+    kernel_start = .;
 
-    .text BLOCK(4K) : ALIGN(4K) {
-        *(.multiboot2)
-        *(.text)
-    }
+    .text ALIGN(4K) : {
+        KEEP(*(.multiboot2))
+        *(.text .text.*)
+    } :text
 
-    .rodata BLOCK(4K) : ALIGN(4K) {
-        *(.rodata)
-    }
+    .rodata ALIGN(4K) : { *(.rodata .rodata.*) } :rodata
 
-    .data BLOCK(4K) : ALIGN(4K) {
-        *(.data)
-    }
+    .data ALIGN(4K) : { *(.data .data.*) } :data
 
-    .bss BLOCK(4K) : ALIGN(4K) {
+    .bss ALIGN(4K) : {
         *(COMMON)
-        *(.bss)
-    }
+        *(.bss .bss.*)
+    } :data
+
+    kernel_end = .;
+
+    /DISCARD/ : { *(.comment) *(.eh_frame*) *(.note*) }
 }

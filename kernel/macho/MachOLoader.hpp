@@ -17,6 +17,10 @@ constexpr uint32_t CPU_TYPE_ARM64  = 0x0100000Cu;
 constexpr uint32_t LC_SEGMENT_64   = 0x19u;
 constexpr uint32_t LC_LOAD_DYLIB   = 0x0Cu;
 constexpr uint32_t LC_MAIN         = 0x80000028u;
+constexpr uint32_t LC_UNIXTHREAD   = 0x05u;
+constexpr uint32_t MH_EXECUTE      = 0x02u;
+constexpr uint32_t ARM_THREAD_STATE64 = 6u;
+constexpr size_t   MAX_IMAGE_BYTES = 64u * 1024u * 1024u;
 
 struct MachHeader64 {
     uint32_t magic;
@@ -77,7 +81,12 @@ struct ParsedMachO {
     uint32_t cputype = 0;
     uint32_t filetype = 0;
     uint32_t segmentCount = 0;
-    uint64_t entryOffset = 0;
+    uint64_t entryOffset = 0;   // LC_MAIN: file offset of main() inside the slice
+    uint64_t entryVaddr = 0;    // Guest address of the first instruction
+    bool hasEntry = false;
+    bool entryIsUnixThread = false;
+    size_t sliceOffset = 0;     // Where this slice starts in the file (0 unless universal)
+    size_t sliceSize = 0;
     std::string archName;
     std::vector<MachOSegmentInfo> segments;
     std::vector<std::string> dylibs;
@@ -85,5 +94,8 @@ struct ParsedMachO {
 
 ParsedMachO parseMachO64(const uint8_t* buffer, size_t size);
 ParsedMachO parseMachO64File(const std::string& path);
+
+// Reads a whole file, refusing empty files and anything above MAX_IMAGE_BYTES.
+bool readImageFile(const std::string& path, std::vector<uint8_t>& out);
 
 } // namespace bosx::kernel::macho

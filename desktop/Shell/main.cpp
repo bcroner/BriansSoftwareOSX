@@ -7,6 +7,8 @@
 #include "MachOEmulator.hpp"
 #include "Arm64Assembler.hpp"
 #include "MachIPC.hpp"
+#include "BSVersion.hpp"
+#include "CommandInterpreter.hpp"
 
 #include <SDL.h>
 #include "imgui.h"
@@ -14,11 +16,13 @@
 #include "imgui_impl_sdlrenderer2.h"
 
 #include <filesystem>
-#include <fstream>
 #include <vector>
 #include <string>
 #include <algorithm>
+#include <chrono>
+#include <functional>
 #include <cctype>
+#include <cfloat>
 #include <ctime>
 #include <cstdio>
 #include <cstring>
@@ -28,48 +32,104 @@ namespace fs = std::filesystem;
 using namespace bosx::foundation;
 using namespace bosx::appkit;
 
+namespace {
+// ImGui::InputTextMultiline over a std::string that grows with the text.
+int growString(ImGuiInputTextCallbackData* data) {
+    if (data->EventFlag == ImGuiInputTextFlags_CallbackResize) {
+        auto* str = static_cast<std::string*>(data->UserData);
+        str->resize(static_cast<size_t>(data->BufTextLen));
+        data->Buf = str->data();
+    }
+    return 0;
+}
+
+bool inputTextMultiline(const char* label, std::string& text, ImVec2 size) {
+    return ImGui::InputTextMultiline(label, text.data(), text.capacity() + 1, size,
+        ImGuiInputTextFlags_CallbackResize | ImGuiInputTextFlags_AllowTabInput, growString, &text);
+}
+} // namespace
+
 class FinderWindow : public BSWindow {
 public:
     FinderWindow() : BSWindow("finder", "Finder", {70.0f, 55.0f, 650.0f, 410.0f}) {
-        currentPath_ = fs::current_path();
+        std::error_code ec;
+        startPath_ = fs::current_path(ec);
+        if (ec) startPath_ = "/";
+        goTo(startPath_);
+    }
+
+    std::function<void(const fs::path&)> onOpenText;
+
+    void goTo(const fs::path& dir) {
+        currentPath_ = dir;
+        selectedName_.clear();
+        status_.clear();
+        selectedMachO_ = {};
         refresh();
     }
 
     void refresh() {
         entries_.clear();
         std::error_code ec;
-        for (const auto& entry : fs::directory_iterator(currentPath_, ec)) {
-            entries_.push_back(entry);
+        for (fs::directory_iterator it(currentPath_, ec), end; !ec && it != end; it.increment(ec)) {
+            std::error_code typeEc;
+            const bool isDir = it->is_directory(typeEc);
+            const bool isFile = it->is_regular_file(typeEc);
+            const auto size = isFile ? it->file_size(typeEc) : 0;
+            entries_.push_back({it->path(), it->path().filename().string(), isDir, isFile, typeEc ? 0 : size});
         }
+        if (ec) status_ = "Cannot read this folder: " + ec.message();
+        std::sort(entries_.begin(), entries_.end(), [](const Entry& a, const Entry& b) {
+            return a.isDir != b.isDir ? a.isDir : a.name < b.name;
+        });
     }
 
-    const std::vector<fs::directory_entry>& entries() const noexcept { return entries_; }
+    // Folders open here, Mach-O files open the inspector, and text files open in TextEdit.
+    void open(const fs::path& path) {
+        std::error_code ec;
+        setVisible(true);
+        if (fs::is_directory(path, ec)) {
+            goTo(path);
+            return;
+        }
+        if (path.parent_path() != currentPath_) goTo(path.parent_path());
+        select(path);
+        if (!selectedMachO_.valid && onOpenText) onOpenText(path);
+    }
+
+    struct Entry {
+        fs::path path;
+        std::string name;
+        bool isDir = false;
+        bool isFile = false;
+        std::uintmax_t size = 0;
+    };
+
+    const std::vector<Entry>& entries() const noexcept { return entries_; }
 
     void renderContent() override {
         ImGui::BeginChild("Sidebar", ImVec2(145, 0), true);
         ImGui::TextDisabled("Favorites");
         if (ImGui::Selectable("Home")) {
             if (const char* home = std::getenv("HOME")) {
-                currentPath_ = home;
-                refresh();
+                goTo(home);
             }
         }
         if (ImGui::Selectable("Project Root")) {
-            currentPath_ = fs::current_path();
-            refresh();
+            goTo(startPath_);
         }
         if (ImGui::Selectable("/tmp")) {
-            currentPath_ = "/tmp";
-            refresh();
+            goTo("/tmp");
         }
         ImGui::EndChild();
 
         ImGui::SameLine();
         ImGui::BeginChild("FileView", ImVec2(0, 0), true);
         if (ImGui::Button("< Up") && currentPath_.has_parent_path()) {
-            currentPath_ = currentPath_.parent_path();
-            refresh();
+            goTo(currentPath_.parent_path());
         }
+        ImGui::SameLine();
+        if (ImGui::Button("Refresh")) refresh();
         ImGui::SameLine();
         ImGui::Text("%s", currentPath_.string().c_str());
         ImGui::Separator();
@@ -80,45 +140,34 @@ public:
             ImGui::TableSetupColumn("Size");
             ImGui::TableHeadersRow();
 
+            fs::path toOpen;
             for (const auto& entry : entries_) {
-                std::error_code ec;
-                bool isDir = entry.is_directory(ec);
-                std::string name = entry.path().filename().string();
-
                 ImGui::TableNextRow();
                 ImGui::TableSetColumnIndex(0);
-                std::string label = (isDir ? "[DIR] " : "      ") + name;
-                if (ImGui::Selectable(label.c_str(), false, ImGuiSelectableFlags_SpanAllColumns)) {
-                    if (isDir) {
-                        currentPath_ = entry.path();
-                        selectedMachO_ = {};
-                        refresh();
-                        break;
-                    } else {
-                        selectedFileName_ = name;
-                        selectedMachO_ = bosx::kernel::macho::parseMachO64File(entry.path().string());
-                    }
+                const std::string label = (entry.isDir ? "[DIR] " : "      ") + entry.name + "##" + entry.name;
+                if (ImGui::Selectable(label.c_str(), entry.name == selectedName_,
+                        ImGuiSelectableFlags_SpanAllColumns | ImGuiSelectableFlags_AllowDoubleClick)) {
+                    if (entry.isDir || ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) toOpen = entry.path;
+                    else select(entry.path);
                 }
                 ImGui::TableSetColumnIndex(1);
-                ImGui::TextUnformatted(isDir ? "Folder" : "Document");
+                ImGui::TextUnformatted(entry.isDir ? "Folder" : entry.isFile ? "Document" : "Special");
                 ImGui::TableSetColumnIndex(2);
-                if (!isDir) {
-                    auto sz = entry.file_size(ec);
-                    ImGui::Text("%llu B", static_cast<unsigned long long>(sz));
-                } else {
-                    ImGui::TextUnformatted("--");
-                }
+                if (entry.isFile) ImGui::Text("%llu B", static_cast<unsigned long long>(entry.size));
+                else ImGui::TextUnformatted("--");
             }
             ImGui::EndTable();
+            if (!toOpen.empty()) open(toOpen);  // after the loop: this replaces entries_
         }
+        if (!status_.empty()) ImGui::TextDisabled("%s", status_.c_str());
         if (selectedMachO_.valid) {
             ImGui::Separator();
             ImGui::TextColored(ImVec4(0.4f, 0.85f, 1.0f, 1.0f),
                 "Mach-O 64 Inspector: %s | Arch: %s%s | Entry: 0x%llx | Segments: %u | Dylibs: %zu",
-                selectedFileName_.c_str(),
+                selectedName_.c_str(),
                 selectedMachO_.archName.c_str(),
                 selectedMachO_.isUniversalFat ? " (Universal Fat)" : "",
-                static_cast<unsigned long long>(selectedMachO_.entryOffset),
+                static_cast<unsigned long long>(selectedMachO_.entryVaddr),
                 selectedMachO_.segmentCount,
                 selectedMachO_.dylibs.size());
             for (const auto& seg : selectedMachO_.segments) {
@@ -136,25 +185,38 @@ public:
     }
 
 private:
+    fs::path startPath_;
     fs::path currentPath_;
-    std::vector<fs::directory_entry> entries_;
-    std::string selectedFileName_;
+    std::vector<Entry> entries_;
+    std::string selectedName_;
+    std::string status_;
     bosx::kernel::macho::ParsedMachO selectedMachO_;
+
+    void select(const fs::path& path) {
+        selectedName_ = path.filename().string();
+        selectedMachO_ = bosx::kernel::macho::parseMachO64File(path.string());
+    }
 };
 
 class TerminalWindow : public BSWindow {
 public:
-    TerminalWindow() : BSWindow("terminal", "Terminal", {210.0f, 130.0f, 580.0f, 350.0f}) {
-        history_.push_back("BriansSoftwareOSX Darwin-Compatible Clean-Room Shell v1.0.0");
-        history_.push_back("Type 'help', 'uname', 'macho', 'version', or 'clear'.");
+    explicit TerminalWindow(const std::string& selfPath)
+        : BSWindow("terminal", "Terminal", {210.0f, 130.0f, 580.0f, 350.0f}), shell_(selfPath) {
+        history_.push_back("BriansSoftwareOSX Darwin-Compatible Clean-Room Shell v" BOSX_VERSION);
+        history_.push_back("Type 'help' to list commands. Up and Down recall earlier ones.");
     }
+
+    bosx::shell::CommandInterpreter& shell() noexcept { return shell_; }
 
     void renderContent() override {
         ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.08f, 0.09f, 0.11f, 0.96f));
         ImGui::BeginChild("TermScroll", ImVec2(0, -32), true);
         for (const auto& line : history_) {
-            ImGui::TextWrapped("%s", line.c_str());
+            ImGui::PushTextWrapPos(0.0f);
+            ImGui::TextUnformatted(line.c_str());
+            ImGui::PopTextWrapPos();
         }
+        if (shell_.busy()) ImGui::TextDisabled("running...");
         if (scrollToBottom_) {
             ImGui::SetScrollHereY(1.0f);
             scrollToBottom_ = false;
@@ -162,72 +224,59 @@ public:
         ImGui::EndChild();
         ImGui::PopStyleColor();
 
-        ImGui::Text("bosx%%");
+        const std::string dir = shell_.cwd().filename().string();
+        ImGui::Text("%s bosx%%", dir.empty() ? "/" : dir.c_str());
         ImGui::SameLine();
         ImGui::SetNextItemWidth(-1);
-        if (ImGui::InputText("##TermInput", inputBuf_, sizeof(inputBuf_), ImGuiInputTextFlags_EnterReturnsTrue)) {
-            std::string cmd(inputBuf_);
+        if (ImGui::InputText("##TermInput", inputBuf_, sizeof(inputBuf_),
+                ImGuiInputTextFlags_EnterReturnsTrue | ImGuiInputTextFlags_CallbackHistory, recall, this)) {
+            const std::string cmd(inputBuf_);
             inputBuf_[0] = '\0';
-            history_.push_back("bosx% " + cmd);
-            execute(cmd);
-            scrollToBottom_ = true;
+            run(cmd);
             ImGui::SetKeyboardFocusHere(-1);
         }
     }
 
-private:
-    void execute(const std::string& cmd) {
-        if (cmd == "help") {
-            history_.push_back("Available commands: help, uname, macho [path], run-macho [path], ipc-demo, version, clear");
-        } else if (cmd == "uname") {
-            history_.push_back("BriansSoftwareOSX 0.2.0 Clean-Room Kernel (AGPL-3.0-or-later)");
-        } else if (cmd == "version") {
-            history_.push_back("BriansSoftwareOSX v1.0.0 (Aqua Compositor + Spotlight + BSAppKit)");
-        } else if (cmd == "macho" || cmd.rfind("macho ", 0) == 0) {
-            std::string target = (cmd.size() > 6) ? cmd.substr(6) : "./build/bosx-shell";
-            auto parsed = bosx::kernel::macho::parseMachO64File(target);
-            if (!parsed.valid) {
-                history_.push_back("Mach-O 64: Not a valid 64-bit Mach-O binary -> " + target);
-            } else {
-                char buf[256];
-                std::snprintf(buf, sizeof(buf),
-                    "Mach-O 64 [%s]: arch=%s%s entry=0x%llx segments=%u dylibs=%zu",
-                    target.c_str(), parsed.archName.c_str(),
-                    parsed.isUniversalFat ? " (FAT)" : "",
-                    static_cast<unsigned long long>(parsed.entryOffset),
-                    parsed.segmentCount, parsed.dylibs.size());
-                history_.push_back(buf);
-                for (const auto& seg : parsed.segments) {
-                    char sbuf[192];
-                    std::snprintf(sbuf, sizeof(sbuf), "  [LC_SEGMENT_64] %-12s vm=0x%llx size=0x%llx",
-                        seg.name.c_str(),
-                        static_cast<unsigned long long>(seg.vmaddr),
-                        static_cast<unsigned long long>(seg.vmsize));
-                    history_.push_back(sbuf);
-                }
-                for (const auto& dl : parsed.dylibs) {
-                    history_.push_back("  [LC_LOAD_DYLIB] " + dl);
-                }
-            }
-        } else if (cmd == "ipc-demo") {
-            auto& ipc = bosx::kernel::ipc::MachKernelIPC::shared();
-            uint32_t clientPid = ipc.spawnTask("com.bosx.FinderClient", 31);
-            bosx::kernel::ipc::MachPortName serverPort = 0;
-            ipc.allocatePort(100, bosx::kernel::ipc::MACH_PORT_RIGHT_RECEIVE, serverPort);
-            bosx::kernel::ipc::MachMessage msg{serverPort, 0, 1001, clientPid, "kCFRunLoopWakeUp"};
-            ipc.sendMessage(msg);
-            bosx::kernel::ipc::MachMessage rx{};
-            ipc.receiveMessage(100, serverPort, rx);
-            history_.push_back("Mach IPC round-trip completed! Check Activity Monitor -> Mach IPC & Tasks.");
-        } else if (cmd == "clear") {
-            history_.clear();
-        } else if (!cmd.empty()) {
-            history_.push_back("zsh: command not found: " + cmd);
-        }
+    void run(const std::string& cmd) {
+        append({"bosx% " + cmd});
+        if (!cmd.empty() && (commands_.empty() || commands_.back() != cmd)) commands_.push_back(cmd);
+        recallIndex_ = commands_.size();
+        const auto result = shell_.execute(cmd);
+        if (result.clear) history_.clear();
+        append(result.lines);
     }
 
-    char inputBuf_[256] = {0};
+    // Collects output from slow commands, even while the window is hidden.
+    void pollShell() {
+        const auto lines = shell_.poll();
+        if (!lines.empty()) append(lines);
+    }
+
+private:
+    static constexpr size_t kMaxLines = 5000;
+
+    void append(const std::vector<std::string>& lines) {
+        history_.insert(history_.end(), lines.begin(), lines.end());
+        if (history_.size() > kMaxLines) history_.erase(history_.begin(), history_.end() - kMaxLines);
+        scrollToBottom_ = true;
+    }
+
+    static int recall(ImGuiInputTextCallbackData* data) {
+        auto* self = static_cast<TerminalWindow*>(data->UserData);
+        size_t& i = self->recallIndex_;
+        if (data->EventKey == ImGuiKey_UpArrow && i > 0) --i;
+        else if (data->EventKey == ImGuiKey_DownArrow && i < self->commands_.size()) ++i;
+        else return 0;
+        data->DeleteChars(0, data->BufTextLen);
+        if (i < self->commands_.size()) data->InsertChars(0, self->commands_[i].c_str());
+        return 0;
+    }
+
+    bosx::shell::CommandInterpreter shell_;
+    char inputBuf_[512] = {0};
     std::vector<std::string> history_;
+    std::vector<std::string> commands_;
+    size_t recallIndex_ = 0;
     bool scrollToBottom_ = false;
 };
 
@@ -236,33 +285,89 @@ public:
     TextEditWindow() : BSWindow("textedit", "TextEdit", {340.0f, 160.0f, 520.0f, 340.0f}) {
         setVisible(false);
         std::snprintf(pathBuf_, sizeof(pathBuf_), "/tmp/bosx_note.txt");
-        std::snprintf(textBuf_, sizeof(textBuf_),
-            "// SPDX-License-Identifier: AGPL-3.0-or-later\nWelcome to BriansSoftwareOSX v1.0.0 TextEdit!\n");
+        text_ = "Welcome to BriansSoftwareOSX v" BOSX_VERSION " TextEdit!\n";
+    }
+
+    // Asks first if there are unsaved changes.
+    void openFile(const fs::path& path) {
+        setVisible(true);
+        pendingOpen_ = path;
+        if (!modified_) loadPending();
+        else askDiscard_ = true;
+    }
+
+    void newDocument() {
+        setVisible(true);
+        pendingOpen_.clear();
+        if (!modified_) loadPending();
+        else askDiscard_ = true;
+    }
+
+    void save() {
+        std::string error;
+        if (bosx::shell::saveTextFile(pathBuf_, text_, error)) {
+            modified_ = false;
+            status_ = "Saved";
+        } else {
+            status_ = "Not saved: " + error;
+        }
     }
 
     void renderContent() override {
-        ImGui::SetNextItemWidth(280.0f);
-        ImGui::InputText("##SavePath", pathBuf_, sizeof(pathBuf_));
+        ImGui::SetNextItemWidth(260.0f);
+        ImGui::InputText("##Path", pathBuf_, sizeof(pathBuf_));
         ImGui::SameLine();
-        if (ImGui::Button("Save")) {
-            std::ofstream out(pathBuf_);
-            if (out) {
-                out << textBuf_;
-                status_ = "Saved!";
-            } else {
-                status_ = "Save failed";
-            }
-        }
+        if (ImGui::Button("Open")) openFile(pathBuf_);
         ImGui::SameLine();
-        ImGui::TextDisabled("%zu chars  %s", std::strlen(textBuf_), status_.c_str());
+        if (ImGui::Button("Save")) save();
+        ImGui::SameLine();
+        ImGui::TextDisabled("%zu bytes%s  %s", text_.size(), modified_ ? ", edited" : "", status_.c_str());
 
-        ImGui::InputTextMultiline("##Editor", textBuf_, sizeof(textBuf_), ImVec2(-1, -1));
+        if (inputTextMultiline("##Editor", text_, ImVec2(-1, -1))) {
+            modified_ = true;
+            status_.clear();
+        }
+
+        if (askDiscard_) {
+            ImGui::OpenPopup("Discard changes?");
+            askDiscard_ = false;
+        }
+        if (ImGui::BeginPopupModal("Discard changes?", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+            ImGui::TextUnformatted("The current document has changes that are not saved.");
+            if (ImGui::Button("Discard Them")) { loadPending(); ImGui::CloseCurrentPopup(); }
+            ImGui::SameLine();
+            if (ImGui::Button("Keep Editing")) ImGui::CloseCurrentPopup();
+            ImGui::EndPopup();
+        }
     }
 
 private:
-    char pathBuf_[256] = {0};
-    char textBuf_[16384] = {0};
+    void loadPending() {
+        if (pendingOpen_.empty()) {
+            text_.clear();
+            std::snprintf(pathBuf_, sizeof(pathBuf_), "/tmp/untitled.txt");
+            modified_ = false;
+            status_ = "New document";
+            return;
+        }
+        const std::string path = pendingOpen_.string();
+        std::string error;
+        if (path.size() >= sizeof(pathBuf_)) error = "path is too long";
+        if (error.empty() && bosx::shell::loadTextFile(pendingOpen_, text_, error)) {
+            std::snprintf(pathBuf_, sizeof(pathBuf_), "%s", path.c_str());
+            modified_ = false;
+            status_ = "Opened";
+        } else {
+            status_ = "Cannot open " + pendingOpen_.filename().string() + ": " + error;
+        }
+    }
+
+    char pathBuf_[1024] = {0};
+    std::string text_;
     std::string status_;
+    fs::path pendingOpen_;
+    bool modified_ = false;
+    bool askDiscard_ = false;
 };
 
 class ActivityMonitorWindow : public BSWindow {
@@ -274,7 +379,6 @@ public:
 
     void renderContent() override {
         auto& ipc = bosx::kernel::ipc::MachKernelIPC::shared();
-        ipc.runSchedulerTick();
 
         if (ImGui::BeginTabBar("ActivityTabs")) {
             if (ImGui::BeginTabItem("GUI Processes")) {
@@ -316,6 +420,8 @@ public:
                     ipc.sendMessage({p, 0, 42, senderPid, "mach_msg_ping"});
                     bosx::kernel::ipc::MachMessage rx{};
                     ipc.receiveMessage(100, p, rx);
+                    ipc.deallocatePort(100, p);
+                    ipc.terminateTask(senderPid);
                 }
                 ImGui::SameLine();
                 if (ImGui::Button("Reset Kernel IPC")) {
@@ -415,6 +521,12 @@ SVC #0x80
             lastResult_.finalCpu.flagC ? 1 : 0,
             lastResult_.finalCpu.flagV ? 1 : 0);
 
+        if (lastResult_.ok) {
+            ImGui::TextDisabled("%s, status %d", bosx::kernel::emu::stopReasonName(lastResult_.stopReason), lastResult_.exitCode);
+        } else {
+            ImGui::TextColored(ImVec4(1.0f, 0.70f, 0.30f, 1.0f), "Stopped: %s. %s",
+                bosx::kernel::emu::stopReasonName(lastResult_.stopReason), lastResult_.stopDetail.c_str());
+        }
         if (!asmError_.empty()) {
             ImGui::TextColored(ImVec4(1.0f, 0.35f, 0.35f, 1.0f), "Assembler Error: %s", asmError_.c_str());
         }
@@ -451,11 +563,14 @@ SVC #0x80
         ImGui::EndChild();
 
         ImGui::SameLine();
-        ImGui::BeginChild("TracePane", ImVec2(0, 0), true);
+        ImGui::BeginChild("TracePane", ImVec2(0, 0), true, ImGuiWindowFlags_HorizontalScrollbar);
         ImGui::TextDisabled("Execution & Syscall Trace");
         ImGui::Separator();
-        for (const auto& line : lastResult_.traceLog) {
-            ImGui::TextWrapped("%s", line.c_str());
+        ImGuiListClipper clipper;
+        clipper.Begin(static_cast<int>(lastResult_.traceLog.size()));
+        while (clipper.Step()) {
+            for (int i = clipper.DisplayStart; i < clipper.DisplayEnd; ++i)
+                ImGui::TextUnformatted(lastResult_.traceLog[static_cast<size_t>(i)].c_str());
         }
         if (!lastResult_.stdoutLog.empty()) {
             ImGui::Separator();
@@ -478,7 +593,7 @@ public:
     }
 
     void renderContent() override {
-        ImGui::Text("BriansSoftwareOSX v1.0.0");
+        ImGui::Text("BriansSoftwareOSX v" BOSX_VERSION);
         ImGui::Separator();
         ImGui::BulletText("License: GNU AGPL-3.0-or-later");
         ImGui::BulletText("Compliance: 100%% Clean-Room Implementation");
@@ -507,57 +622,80 @@ bool containsCaseInsensitive(const std::string& haystack, const std::string& nee
     return it != haystack.end();
 }
 
-void renderTrafficLights(BSWindow* w, ImGuiViewport* vp) {
-    ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 8.0f);
+bool lightButton(const std::string& id, ImVec4 color, const char* tip) {
+    ImGui::PushStyleColor(ImGuiCol_Button, color);
+    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(color.x + 0.1f, color.y + 0.1f, color.z + 0.1f, 1.0f));
+    ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(color.x * 0.8f, color.y * 0.8f, color.z * 0.8f, 1.0f));
+    const bool clicked = ImGui::Button(("##" + id).c_str(), ImVec2(14, 14));
+    ImGui::PopStyleColor(3);
+    ImGui::SetItemTooltip("%s", tip);
+    return clicked;
+}
 
-    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.95f, 0.30f, 0.28f, 1.0f));
-    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(1.0f, 0.42f, 0.40f, 1.0f));
-    if (ImGui::Button(("##close_" + w->id().str()).c_str(), ImVec2(14, 14))) {
-        w->setVisible(false);
+void toggleZoom(BSWindow* w, const ImGuiViewport* vp) {
+    if (!w->isZoomed()) {
+        w->setSavedFrame(w->frame());
+        w->frame() = {12.0f, 34.0f, vp->Size.x - 24.0f, vp->Size.y - 115.0f};
+        w->setZoomed(true);
+    } else {
+        w->frame() = w->savedFrame();
+        w->setZoomed(false);
+        w->setFrameDirty(true);  // move the window back on the next frame
     }
-    ImGui::PopStyleColor(2);
+}
 
+// The window's title bar: close, minimize, zoom, then the title.
+void renderTrafficLights(BSWindow* w, const ImGuiViewport* vp) {
+    const std::string id = w->id().str();
+    ImGui::PushItemFlag(ImGuiItemFlags_NoNav, true);  // or Return could close a window that just opened
+    ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 7.0f);
+    if (lightButton("close_" + id, ImVec4(0.95f, 0.30f, 0.28f, 1.0f), "Close")) w->setVisible(false);
     ImGui::SameLine(0.0f, 6.0f);
-    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.96f, 0.74f, 0.18f, 1.0f));
-    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(1.0f, 0.84f, 0.30f, 1.0f));
-    if (ImGui::Button(("##min_" + w->id().str()).c_str(), ImVec2(14, 14))) {
-        w->setMinimized(true);
-    }
-    ImGui::PopStyleColor(2);
-
+    if (lightButton("min_" + id, ImVec4(0.96f, 0.74f, 0.18f, 1.0f), "Minimize")) w->setMinimized(true);
     ImGui::SameLine(0.0f, 6.0f);
-    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.20f, 0.78f, 0.35f, 1.0f));
-    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.32f, 0.90f, 0.46f, 1.0f));
-    if (ImGui::Button(("##zoom_" + w->id().str()).c_str(), ImVec2(14, 14))) {
-        if (!w->isZoomed()) {
-            w->setSavedFrame(w->frame());
-            w->frame() = {12.0f, 34.0f, vp->Size.x - 24.0f, vp->Size.y - 115.0f};
-            w->setZoomed(true);
-        } else {
-            w->frame() = w->savedFrame();
-            w->setZoomed(false);
-        }
-    }
-    ImGui::PopStyleColor(2);
+    if (lightButton("zoom_" + id, ImVec4(0.20f, 0.78f, 0.35f, 1.0f), "Zoom")) toggleZoom(w, vp);
     ImGui::PopStyleVar();
+    ImGui::PopItemFlag();
 
     ImGui::SameLine(0.0f, 12.0f);
-    ImGui::TextDisabled("%s", w->title().c_str());
+    ImGui::TextUnformatted(w->title().c_str());
     ImGui::Separator();
+}
+
+bool saveScreenshot(SDL_Renderer* renderer, const std::string& path) {
+    int w = 0, h = 0;
+    SDL_GetRendererOutputSize(renderer, &w, &h);
+    SDL_Surface* shot = SDL_CreateRGBSurfaceWithFormat(0, w, h, 32, SDL_PIXELFORMAT_ARGB8888);
+    const bool ok = shot && SDL_RenderReadPixels(renderer, nullptr, SDL_PIXELFORMAT_ARGB8888, shot->pixels, shot->pitch) == 0 &&
+                    SDL_SaveBMP(shot, path.c_str()) == 0;
+    if (!ok) std::fprintf(stderr, "screenshot failed: %s\n", SDL_GetError());
+    if (shot) SDL_FreeSurface(shot);
+    return ok;
 }
 } // namespace
 
 int main(int argc, char** argv) {
     bool headless = false;
+    std::string screenshotPath;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--headless") == 0) {
             headless = true;
+        } else if (std::strcmp(argv[i], "--screenshot") == 0 && i + 1 < argc) {
+            headless = true;
+            screenshotPath = argv[++i];
+        } else if (std::strcmp(argv[i], "--version") == 0) {
+            std::printf("BriansSoftwareOSX v%s\n", BOSX_VERSION);
+            return 0;
+        } else {
+            std::fprintf(stderr, "usage: %s [--headless] [--screenshot file.bmp] [--version]\n", argv[0]);
+            return std::strcmp(argv[i], "--help") == 0 ? 0 : 2;
         }
     }
 
     if (headless) {
         SDL_SetHint(SDL_HINT_VIDEODRIVER, "dummy");
     }
+    SDL_SetHint("SDL_QUIT_ON_LAST_WINDOW_CLOSE", "0");
 
     if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_TIMER) != 0) {
         std::fprintf(stderr, "SDL_Init failed: %s\n", SDL_GetError());
@@ -566,7 +704,7 @@ int main(int argc, char** argv) {
 
     Uint32 winFlags = headless ? SDL_WINDOW_HIDDEN : (SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI);
     SDL_Window* window = SDL_CreateWindow(
-        "BriansSoftwareOSX v1.0.0 Desktop Compositor",
+        "BriansSoftwareOSX v" BOSX_VERSION " Desktop Compositor",
         SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
         1280, 800, winFlags
     );
@@ -593,6 +731,16 @@ int main(int argc, char** argv) {
     ImGuiIO& io = ImGui::GetIO();
     io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
 
+    // Window layout belongs to the user, not to whatever folder the shell was started from.
+    std::string iniPath;
+    if (!headless) {
+        if (char* pref = SDL_GetPrefPath("BriansSoftware", "BriansSoftwareOSX")) {
+            iniPath = std::string(pref) + "imgui.ini";
+            SDL_free(pref);
+        }
+    }
+    io.IniFilename = iniPath.empty() ? nullptr : iniPath.c_str();
+
     ImGui::StyleColorsDark();
     ImGuiStyle& style = ImGui::GetStyle();
     style.WindowRounding = 11.0f;
@@ -609,12 +757,37 @@ int main(int argc, char** argv) {
 
     std::vector<BSWindow*> windows;
     FinderWindow finder;
-    TerminalWindow terminal;
+    TerminalWindow terminal(argv[0]);
     TextEditWindow textEdit;
     ActivityMonitorWindow activity(windows);
     CpuInspectorWindow cpuInspector;
     SettingsWindow settings;
     windows = {&finder, &terminal, &textEdit, &activity, &cpuInspector, &settings};
+
+    finder.onOpenText = [&](const fs::path& p) {
+        textEdit.openFile(p);
+        ImGui::SetWindowFocus(textEdit.title().c_str());
+    };
+    terminal.shell().onOpen = [&](const fs::path& p) { finder.open(p); };
+
+    auto& runLoop = BSApplication::shared().mainRunLoop();
+    runLoop.scheduleTimer(std::chrono::milliseconds(50), [&] { terminal.pollShell(); }, true);
+    runLoop.scheduleTimer(std::chrono::milliseconds(10),
+        [] { bosx::kernel::ipc::MachKernelIPC::shared().runSchedulerTick(); }, true);
+
+    auto activeWindow = [&]() -> BSWindow* {
+        for (auto* w : windows) {
+            if (w->title() == BSApplication::shared().activeAppName()) return w;
+        }
+        return nullptr;
+    };
+    auto activate = [&](BSWindow* w) {
+        w->setVisible(true);
+        BSApplication::shared().setActiveAppName(w->title());
+        ImGui::SetWindowFocus(w->title().c_str());
+    };
+
+    if (headless) terminal.run("run-macho");  // so the smoke test covers the sandbox too
 
     bool spotlightOpen = false;
     bool focusSpotlight = false;
@@ -622,6 +795,7 @@ int main(int argc, char** argv) {
 
     bool running = true;
     int frameCount = 0;
+    int exitCode = 0;
 
     while (running) {
         SDL_Event event;
@@ -629,6 +803,9 @@ int main(int argc, char** argv) {
             ImGui_ImplSDL2_ProcessEvent(&event);
             if (event.type == SDL_QUIT) {
                 running = false;
+            } else if (event.type == SDL_WINDOWEVENT && event.window.event == SDL_WINDOWEVENT_CLOSE) {
+                // SDL's macOS menu also turns Cmd+W into a close request; that shortcut is ours.
+                if (!(SDL_GetModState() & KMOD_GUI)) running = false;
             } else if (event.type == SDL_KEYDOWN) {
                 bool mod = (event.key.keysym.mod & KMOD_CTRL) || (event.key.keysym.mod & KMOD_GUI);
                 if (mod && event.key.keysym.sym == SDLK_SPACE) {
@@ -636,6 +813,17 @@ int main(int argc, char** argv) {
                     focusSpotlight = spotlightOpen;
                 } else if (event.key.keysym.sym == SDLK_ESCAPE && spotlightOpen) {
                     spotlightOpen = false;
+                } else if (mod && event.key.repeat == 0) {
+                    BSWindow* active = activeWindow();
+                    switch (event.key.keysym.sym) {
+                        case SDLK_q: running = false; break;
+                        // Cmd+M belongs to macOS, which minimizes the whole desktop window.
+                        case SDLK_m: if (active && (event.key.keysym.mod & KMOD_CTRL)) active->setMinimized(true); break;
+                        case SDLK_w: if (active) active->setVisible(false); break;
+                        case SDLK_n: activate(&finder); break;
+                        case SDLK_s: if (textEdit.isVisible() && active == &textEdit) textEdit.save(); break;
+                        default: break;
+                    }
                 }
             }
         }
@@ -651,11 +839,11 @@ int main(int argc, char** argv) {
         if (ImGui::BeginMainMenuBar()) {
             if (ImGui::BeginMenu("BOSX")) {
                 if (ImGui::MenuItem("About BriansSoftwareOSX")) {
-                    settings.setVisible(true);
+                    activate(&settings);
                 }
                 ImGui::Separator();
                 if (ImGui::MenuItem("System Settings...")) {
-                    settings.setVisible(true);
+                    activate(&settings);
                 }
                 ImGui::Separator();
                 if (ImGui::MenuItem("Shut Down...", "Cmd+Q")) {
@@ -665,22 +853,25 @@ int main(int argc, char** argv) {
             }
 
             if (ImGui::BeginMenu(BSApplication::shared().activeAppName().c_str())) {
-                if (ImGui::MenuItem("Minimize Active", "Cmd+M")) {
-                    for (auto* w : windows) {
-                        if (w->title() == BSApplication::shared().activeAppName()) {
-                            w->setMinimized(true);
-                        }
-                    }
+                if (ImGui::MenuItem("Close Window", "Cmd+W")) {
+                    if (BSWindow* w = activeWindow()) w->setVisible(false);
+                }
+                if (ImGui::MenuItem("Minimize Active", "Ctrl+M")) {
+                    if (BSWindow* w = activeWindow()) w->setMinimized(true);
                 }
                 ImGui::EndMenu();
             }
 
             if (ImGui::BeginMenu("File")) {
                 if (ImGui::MenuItem("New Finder Window", "Cmd+N")) {
-                    finder.setVisible(true);
+                    activate(&finder);
                 }
                 if (ImGui::MenuItem("New TextEdit Document")) {
-                    textEdit.setVisible(true);
+                    activate(&textEdit);
+                    textEdit.newDocument();
+                }
+                if (ImGui::MenuItem("Save TextEdit Document", "Cmd+S", false, textEdit.isVisible())) {
+                    textEdit.save();
                 }
                 ImGui::EndMenu();
             }
@@ -713,24 +904,33 @@ int main(int argc, char** argv) {
 
         for (auto* w : windows) {
             if (!w->isVisible() || w->isMinimized()) continue;
-            bool open = w->isVisible();
-            ImGui::SetNextWindowPos(ImVec2(w->frame().x, w->frame().y), w->isZoomed() ? ImGuiCond_Always : ImGuiCond_FirstUseEver);
-            ImGui::SetNextWindowSize(ImVec2(w->frame().width, w->frame().height), w->isZoomed() ? ImGuiCond_Always : ImGuiCond_FirstUseEver);
+            const ImGuiCond cond = (w->isZoomed() || w->isFrameDirty()) ? ImGuiCond_Always : ImGuiCond_FirstUseEver;
+            ImGui::SetNextWindowPos(ImVec2(w->frame().x, w->frame().y), cond);
+            ImGui::SetNextWindowSize(ImVec2(w->frame().width, w->frame().height), cond);
+            ImGui::SetNextWindowSizeConstraints(ImVec2(240.0f, 140.0f), ImVec2(FLT_MAX, FLT_MAX));
+            w->setFrameDirty(false);
 
-            if (ImGui::Begin(w->title().c_str(), &open, ImGuiWindowFlags_NoCollapse)) {
+            // Closing or minimizing changes the window's own state, which is read next frame.
+            if (ImGui::Begin(w->title().c_str(), nullptr, ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoCollapse)) {
                 if (ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows)) {
                     BSApplication::shared().setActiveAppName(w->title());
                 }
                 if (!w->isZoomed()) {
                     ImVec2 pos = ImGui::GetWindowPos();
                     ImVec2 sz = ImGui::GetWindowSize();
+                    // Keep the title bar reachable if the desktop shrank or the saved layout is off-screen.
+                    const ImVec2 kept(std::clamp(pos.x, 60.0f - sz.x, std::max(0.0f, vp->Size.x - 60.0f)),
+                                      std::clamp(pos.y, 20.0f, std::max(20.0f, vp->Size.y - 110.0f)));
+                    if (kept.x != pos.x || kept.y != pos.y) {
+                        ImGui::SetWindowPos(kept);
+                        pos = kept;
+                    }
                     w->frame() = {pos.x, pos.y, sz.x, sz.y};
                 }
                 renderTrafficLights(w, vp);
                 w->renderContent();
             }
             ImGui::End();
-            w->setVisible(open);
         }
 
         if (spotlightOpen) {
@@ -747,33 +947,47 @@ int main(int argc, char** argv) {
                     focusSpotlight = false;
                 }
                 ImGui::SetNextItemWidth(-1);
-                ImGui::InputTextWithHint("##SpotlightInput", "Spotlight Search (Apps & Workspace Files)...", spotlightQuery, sizeof(spotlightQuery));
+                const bool enter = ImGui::InputTextWithHint("##SpotlightInput", "Spotlight Search (Apps & Workspace Files)...",
+                    spotlightQuery, sizeof(spotlightQuery), ImGuiInputTextFlags_EnterReturnsTrue);
                 ImGui::Separator();
 
                 std::string q(spotlightQuery);
+                if (enter && !q.empty()) {  // Return opens the first matching app
+                    for (auto* w : windows) {
+                        if (!containsCaseInsensitive(w->title().str(), q)) continue;
+                        activate(w);
+                        spotlightOpen = false;
+                        spotlightQuery[0] = '\0';
+                        q.clear();
+                        break;
+                    }
+                }
                 for (auto* w : windows) {
                     if (containsCaseInsensitive(w->title().str(), q)) {
                         std::string itemLabel = std::string("[App] ") + w->title().c_str();
                         if (ImGui::Selectable(itemLabel.c_str())) {
-                            w->setVisible(true);
-                            BSApplication::shared().setActiveAppName(w->title());
+                            activate(w);
                             spotlightOpen = false;
                             spotlightQuery[0] = '\0';
                         }
                     }
                 }
                 if (!q.empty()) {
+                    fs::path toOpen;  // opening can replace finder.entries()
                     for (const auto& entry : finder.entries()) {
-                        std::string fname = entry.path().filename().string();
+                        const std::string& fname = entry.name;
                         if (containsCaseInsensitive(fname, q)) {
                             std::string fileLabel = "[File] " + fname;
                             if (ImGui::Selectable(fileLabel.c_str())) {
-                                finder.setVisible(true);
-                                BSApplication::shared().setActiveAppName("Finder");
+                                toOpen = entry.path;
                                 spotlightOpen = false;
                                 spotlightQuery[0] = '\0';
                             }
                         }
+                    }
+                    if (!toOpen.empty()) {
+                        activate(&finder);
+                        finder.open(toOpen);
                     }
                 }
             }
@@ -782,7 +996,9 @@ int main(int argc, char** argv) {
             ImGui::PopStyleVar();
         }
 
-        float dockWidth = 646.0f;
+        constexpr float dockButton = 124.0f;
+        const float dockWidth = static_cast<float>(windows.size()) * (dockButton + ImGui::GetStyle().ItemSpacing.x) +
+                                2.0f * ImGui::GetStyle().WindowPadding.x - ImGui::GetStyle().ItemSpacing.x;
         float dockHeight = 64.0f;
         ImGui::SetNextWindowPos(
             ImVec2((vp->Size.x - dockWidth) * 0.5f, vp->Size.y - dockHeight - 10.0f),
@@ -800,12 +1016,11 @@ int main(int argc, char** argv) {
                 BSWindow* w = windows[i];
                 if (i > 0) ImGui::SameLine();
                 ImGui::BeginGroup();
-                if (ImGui::Button(w->title().c_str(), ImVec2(98, 36))) {
+                if (ImGui::Button(w->title().c_str(), ImVec2(dockButton, 36))) {
                     if (w->isVisible() && !w->isMinimized()) {
                         w->setMinimized(true);
                     } else {
-                        w->setVisible(true);
-                        BSApplication::shared().setActiveAppName(w->title());
+                        activate(w);
                     }
                 }
                 float btnCenter = ImGui::GetItemRectMin().x + (ImGui::GetItemRectSize().x * 0.5f);
@@ -832,13 +1047,19 @@ int main(int argc, char** argv) {
             static_cast<Uint8>(bg[2] * 255.0f),
             255
         );
+        // On Retina displays the drawable has more pixels than the window has points.
+        SDL_RenderSetScale(renderer, io.DisplayFramebufferScale.x, io.DisplayFramebufferScale.y);
         SDL_RenderClear(renderer);
         ImGui_ImplSDLRenderer2_RenderDrawData(ImGui::GetDrawData(), renderer);
-        SDL_RenderPresent(renderer);
-
         if (headless && ++frameCount >= 5) {
-            running = false;
+            terminal.shell().wait();
+            terminal.pollShell();
+            if (frameCount >= 8) {
+                if (!screenshotPath.empty() && !saveScreenshot(renderer, screenshotPath)) exitCode = 1;
+                running = false;
+            }
         }
+        SDL_RenderPresent(renderer);
     }
 
     ImGui_ImplSDLRenderer2_Shutdown();
@@ -847,5 +1068,5 @@ int main(int argc, char** argv) {
     SDL_DestroyRenderer(renderer);
     SDL_DestroyWindow(window);
     SDL_Quit();
-    return 0;
+    return exitCode;
 }
